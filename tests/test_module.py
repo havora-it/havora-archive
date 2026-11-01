@@ -153,7 +153,9 @@ def test_quadlet_rules():
         assert c["ContainerName"] == name.removesuffix(".container")
         assert c["Pod"] == "havora-archive.pod"
         assert c["AutoUpdate"] == "registry" and c["LogDriver"] == "journald"
-        assert c["DropCapability"] == "all" and c["NoNewPrivileges"] == "true"
+        assert c["DropCapability"] == "all"
+        # piler: setuid pilerget/pileraget für das WebUI, deshalb ohne NoNewPrivileges
+        assert c.get("NoNewPrivileges") == (None if name == "havora-archive-piler.container" else "true"), name
         assert re.fullmatch(r"registry\.havora-it\.de/havora-archive/(piler|mariadb|manticore):\d+\.\d+", c["Image"])
         assert "PublishPort" not in text, "Ports nur am Pod"
     pod = render("havora-archive.pod", quadlet=True)
