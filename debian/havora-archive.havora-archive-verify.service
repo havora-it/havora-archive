@@ -1,0 +1,10 @@
+[Unit]
+Description=Havora Workspace: Integrität des Mailarchivs prüfen
+Documentation=man:havora-archive(8)
+ConditionPathIsMountPoint=/srv/hv/archive
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/havora-archive verify
+Nice=10
+IOSchedulingClass=idle

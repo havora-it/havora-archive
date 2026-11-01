@@ -1,0 +1,196 @@
+#!/usr/bin/python3 -I
+"""Dienste des Mailarchivs für havora status (module.yaml: status_checks).
+
+Eine Zeile je Dienst im Format des Checkmk-Local-Checks ohne Präfix:
+<zustand> "<name>" <metriken> <text>. Läuft als root (Checkmk).
+
+- Archiv: Container aktiv, Anzahl Mails, letzte archivierte Mail
+  (WARN nach archive.monitoring.max_quiet_hours ohne neue Mail)
+- Archiv Journal: Journal-Brücke nimmt an (Port), Spool leer, keine
+  Fehler (Zähler aus /srv/hv/archive/state/journal.json)
+- Archiv Integrität: letzte Prüfung (havora-archive verify, Timer
+  wöchentlich): CRIT bei veränderten Mails, WARN wenn älter als 8 Tage
+- Archiv Aufbewahrung: Trigger der Datenbank, keine Frist kürzer als
+  vorgegeben, lokale Konten gesperrt, Löschen nach Ablauf wie in der
+  Antwortdatei, Legal Hold
+
+Umgebung für Tests: HAVORA_ARCHIVE_INFO (JSON statt havora-archive info),
+HAVORA_ARCHIVE_UNITS (JSON {unit: zustand}), HAVORA_ARCHIVE_STATE,
+HAVORA_HOME, HAVORA_ARCHIVE_CONF, HAVORA_ARCHIVE_NOW, HAVORA_ARCHIVE_PORT_OK.
+"""
+import json
+import os
+import socket
+import subprocess
+import time
+from pathlib import Path
+
+OK, WARN, CRIT, UNKNOWN = 0, 1, 2, 3
+HOME = Path(os.environ.get("HAVORA_HOME") or "/srv/hv/archive")
+STATE = Path(os.environ.get("HAVORA_ARCHIVE_STATE", "/var/lib/havora-archive"))
+CONF = Path(os.environ.get("HAVORA_ARCHIVE_CONF", "/etc/havora/archive.json"))
+NOW = float(os.environ.get("HAVORA_ARCHIVE_NOW") or time.time())
+UNITS = ["havora-archive-db.service", "havora-archive-index.service", "havora-archive-piler.service",
+         "havora-archive-journal.service"]
+USER = "hv-archive"
+
+
+def line(state, name, text, metrics="-"):
+    print(f'{state} "{name}" {metrics} {" ".join(str(text).split())}')
+
+
+def load(path):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def ago(ts):
+    seconds = max(0, NOW - float(ts))
+    if seconds < 3600:
+        return f"{int(seconds // 60)} min"
+    if seconds < 172800:
+        return f"{int(seconds // 3600)} h"
+    return f"{int(seconds // 86400)} Tagen"
+
+
+def unit_states():
+    forced = os.environ.get("HAVORA_ARCHIVE_UNITS")
+    if forced:
+        return json.loads(forced)
+    states = {}
+    for unit in UNITS:
+        try:
+            done = subprocess.run(["systemctl", "--user", "-M", f"{USER}@", "show", "-P", "ActiveState", unit],
+                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+            states[unit] = done.stdout.strip() or "unbekannt"
+        except (OSError, subprocess.TimeoutExpired):
+            states[unit] = "unbekannt"
+    return states
+
+
+def archive_info():
+    forced = os.environ.get("HAVORA_ARCHIVE_INFO")
+    if forced:
+        return json.loads(forced)
+    done = subprocess.run(["/usr/sbin/havora-archive", "info"], stdin=subprocess.DEVNULL, capture_output=True,
+                          text=True, timeout=25)
+    if done.returncode != 0:
+        raise RuntimeError(" ".join(done.stderr.split())[-200:] or "havora-archive info gescheitert")
+    return json.loads(done.stdout)
+
+
+def port_ok():
+    forced = os.environ.get("HAVORA_ARCHIVE_PORT_OK")
+    if forced is not None:
+        return forced == "1"
+    try:
+        with socket.create_connection(("127.0.0.1", 7358), timeout=3):
+            return True
+    except OSError:
+        return False
+
+
+def main():
+    conf = load(CONF) or {}
+    quiet_hours = (conf.get("monitoring") or {}).get("max_quiet_hours", 72)
+    states = unit_states()
+    down = [u.removesuffix(".service") for u, s in states.items() if s != "active"]
+    try:
+        info = archive_info()
+    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as e:
+        info = None
+        error = str(e)
+
+    # Archiv
+    if down:
+        line(CRIT, "Archiv", "nicht aktiv: " + ", ".join(down))
+    elif info is None:
+        line(CRIT, "Archiv", f"Datenbank nicht lesbar: {error}")
+    else:
+        total, last = info["total"], info["last_arrived"]
+        metrics = f"mails={total}"
+        if not total:
+            line(OK, "Archiv", "aktiv, noch keine Mail archiviert", metrics)
+        elif quiet_hours and NOW - last > quiet_hours * 3600:
+            line(WARN, "Archiv", f"{total} Mails, letzte vor {ago(last)} (seit über {quiet_hours} h keine "
+                 "neue: Journal von havora-mail prüfen)", metrics)
+        else:
+            line(OK, "Archiv", f"{total} Mails, letzte archiviert vor {ago(last)}", metrics)
+
+    # Archiv Journal
+    journal = load(HOME / "state" / "journal.json") or {}
+    spool = int(journal.get("spool") or 0)
+    failed = int(journal.get("failed") or 0)
+    metrics = f"spool={spool};1;50|failed={failed}"
+    if not port_ok():
+        line(CRIT, "Archiv Journal", "Journal-Brücke nimmt nicht an (127.0.0.1:7358); Stalwart weist Mail "
+             "vorläufig ab, solange sie fehlt", metrics)
+    elif failed:
+        line(CRIT, "Archiv Journal", f"{failed} Mails weder archiviert noch im Spool (tempfail an Stalwart), "
+             f"zuletzt: {journal.get('last_error_text')}", metrics)
+    elif spool:
+        line(WARN, "Archiv Journal", f"{spool} Mails im Spool (piler nimmt nicht an: "
+             f"{journal.get('last_error_text')}), werden nachgeliefert", metrics)
+    else:
+        line(OK, "Archiv Journal", f"nimmt an, {journal.get('archived', 0)} Mails archiviert seit Einrichtung"
+             + (f", letzte vor {ago(journal['last_archived'])}" if journal.get("last_archived") else ""), metrics)
+
+    # Archiv Integrität
+    verify = load(STATE / "verify.json")
+    if verify is None:
+        line(WARN, "Archiv Integrität", "noch nicht geprüft (havora-archive verify, Timer wöchentlich)")
+    elif verify.get("failed"):
+        ids = ", ".join(str(i) for i in verify["failed"][:10])
+        line(CRIT, "Archiv Integrität", f"{len(verify['failed'])} Mails verändert oder nicht lesbar (ID {ids}), "
+             f"geprüft vor {ago(verify['time'])}", f"failed={len(verify['failed'])}")
+    elif verify.get("checked", 0) < verify.get("total", 0) or verify.get("error"):
+        line(CRIT, "Archiv Integrität", f"Prüfung unvollständig: {verify.get('checked')} von {verify.get('total')}"
+             f" {verify.get('error') or ''}")
+    elif NOW - verify["time"] > 8 * 86400:
+        line(WARN, "Archiv Integrität", f"letzte Prüfung vor {ago(verify['time'])} ({verify['checked']} Mails "
+             "in Ordnung)")
+    else:
+        line(OK, "Archiv Integrität", f"{verify['checked']} Mails geprüft, SHA-256 stimmt (vor {ago(verify['time'])})",
+             f"checked={verify['checked']}")
+
+    # Archiv Aufbewahrung
+    if info is None:
+        line(UNKNOWN, "Archiv Aufbewahrung", "Datenbank nicht lesbar")
+        return 0
+    years = conf.get("retention_years")
+    purge = bool(conf.get("purge_expired"))
+    problems, notes = [], []
+    setup = load(STATE / "setup.json") or {}
+    # Nach dem Start bzw. beim ersten apply ist ausstehend normal (DC, Datenbank
+    # starten noch); der Timer zieht alle 10 min nach
+    if setup.get("pending") and NOW - float(setup.get("pending_since") or setup.get("time") or NOW) > 1800:
+        problems.append(f"Einrichtung ausstehend: {setup['pending']}")
+    if len(info["triggers"]) < 5:
+        problems.append(f"Schutz der Datenbank fehlt (Trigger: {', '.join(info['triggers']) or 'keine'}; "
+                        "havora-archive setup)")
+    if info["retention_too_short"]:
+        problems.append(f"{info['retention_too_short']} Mails mit kürzerer Frist als {years} Jahre")
+    if info["local_accounts_open"]:
+        problems.append("lokale Konten des WebUI nicht gesperrt (havora-archive setup)")
+    if info["purge_enabled"] != purge:
+        problems.append("Löschen nach Ablauf im WebUI " + ("an" if info["purge_enabled"] else "aus")
+                        + ", in der Antwortdatei " + ("an" if purge else "aus") + " (havora-archive setup)")
+    notes.append(f"{years} Jahre bis Jahresende, Löschen nach Ablauf {'an' if purge else 'aus'}")
+    if info["legal_holds"]:
+        notes.append(f"Legal Hold: {info['legal_holds']} Adressen")
+    if info.get("expired"):
+        notes.append(f"{info['expired']} Mails abgelaufen")
+    metrics = f"legal_holds={info['legal_holds']}|expired={info.get('expired', 0)}"
+    if problems:
+        state = CRIT if (info["retention_too_short"] or len(info["triggers"]) < 5
+                         or info["local_accounts_open"]) else WARN
+        line(state, "Archiv Aufbewahrung", "; ".join(problems + notes), metrics)
+    else:
+        line(OK, "Archiv Aufbewahrung", ", ".join(notes), metrics)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

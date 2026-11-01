@@ -1,0 +1,437 @@
+#!/usr/bin/python3 -I
+"""havora-archive: Betrieb des Mailarchivs (havora-archive, ADR 0028), als root.
+
+  havora-archive setup              CA des DC, AD-Gruppen, Schutz der Datenbank
+  havora-archive verify             alle Mails entschlüsseln und gegen ihre
+                                    SHA-256 prüfen (Integrität)
+  havora-archive export --from JJJJ-MM-TT --to JJJJ-MM-TT [--address A] [--out DATEI]
+                                    Export für die Betriebsprüfung (Z3): ZIP mit
+                                    EML-Dateien, index.csv und SHA256SUMS
+  havora-archive legal-hold list|add|remove [ADRESSE]
+                                    Sperre gegen Löschen nach Ablauf (Legal Hold)
+  havora-archive info               Kennzahlen als JSON
+
+Einstellungen: /etc/havora/archive.json (havora apply). Ergebnisse für
+havora status unter /var/lib/havora-archive/.
+"""
+import argparse
+import csv
+import datetime
+import hashlib
+import io
+import json
+import os
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+import time
+import zipfile
+from pathlib import Path
+
+CONF = Path(os.environ.get("HAVORA_ARCHIVE_CONF", "/etc/havora/archive.json"))
+STATE = Path(os.environ.get("HAVORA_ARCHIVE_STATE", "/var/lib/havora-archive"))
+SAMBA_EXEC = os.environ.get("HAVORA_SAMBA_EXEC", "/usr/sbin/havora-samba-exec")
+USER = "hv-archive"
+HOME = Path("/srv/hv/archive")
+DC_CA = Path("/srv/hv/identity/lib/private/tls/ca.pem")
+DB, PILER = "havora-archive-db", "havora-archive-piler"
+ADDRESS = re.compile(r"^[^@\s'\"\\]+@[^@\s'\"\\]+$")
+
+
+class Fail(Exception):
+    pass
+
+
+def log(text):
+    print(text, flush=True)
+
+
+def conf():
+    return json.loads(CONF.read_text())
+
+
+def podman(*args, input=None, check=True, timeout=600):
+    """podman des Dienstnutzers (rootless)."""
+    uid = pwd.getpwnam(USER).pw_uid
+    # Ohne den Session-Bus fällt Podman auf cgroupfs zurück, und exec scheitert
+    # an den Rechten der vom Dienste-Manager angelegten cgroup
+    cmd = ["runuser", "-u", USER, "--", "env", f"XDG_RUNTIME_DIR=/run/user/{uid}",
+           f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus", "podman", *args]
+    done = subprocess.run(cmd, input=input, capture_output=True, timeout=timeout, cwd="/")
+    if check and done.returncode != 0:
+        raise Fail(f"podman {' '.join(args[:3])}: {done.stderr.decode(errors='replace').strip()[-400:]}")
+    return done
+
+
+def sql(statements, user="root"):
+    """SQL in der Datenbank piler; Ausgabe tab-getrennt ohne Kopf. root bzw.
+    piler mit dem Passwort aus der Umgebung des Containers (nicht in der
+    Prozessliste)."""
+    var = "MARIADB_ROOT_PASSWORD" if user == "root" else "MARIADB_PASSWORD"
+    script = f'MYSQL_PWD="${var}" exec mariadb -u{user} -N -B piler'
+    done = podman("exec", "-i", DB, "sh", "-c", script, input=statements.encode(), check=False)
+    if done.returncode != 0:
+        raise Fail(f"SQL: {done.stderr.decode(errors='replace').strip()[-400:]}")
+    return done.stdout.decode()
+
+
+def rows(statements):
+    return [line.split("\t") for line in sql(statements).splitlines() if line]
+
+
+def save(name, data):
+    STATE.mkdir(parents=True, exist_ok=True)
+    tmp = STATE / f".{name}.tmp"
+    tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False))
+    os.replace(tmp, STATE / name)
+
+
+def wait_for_schema(timeout):
+    end = time.time() + timeout
+    last = ""
+    while time.time() < end:
+        try:
+            if "metadata" in sql("SHOW TABLES;").split():
+                return
+            last = "Schema fehlt noch"
+        except (Fail, OSError, KeyError) as e:
+            last = str(e)
+        time.sleep(10)
+    raise Fail(f"Datenbank nicht bereit nach {timeout} s ({last})")
+
+
+# --- setup ------------------------------------------------------------------
+
+def retention_sql(years):
+    """Trigger: Aufbewahrung bis Ende des Kalenderjahres + years (§ 147 Abs. 4
+    AO), kein Löschen vor Ablauf, Metadaten (Prüfsummen, Eingang) fest."""
+    floor = f"UNIX_TIMESTAMP(MAKEDATE(YEAR(FROM_UNIXTIME({{arrived}})) + {int(years)} + 1, 1))"
+    running = "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'havora: Aufbewahrungsfrist laeuft noch'"
+    return f"""
+DROP TRIGGER IF EXISTS havora_retention_insert;
+DROP TRIGGER IF EXISTS havora_retention_update;
+DROP TRIGGER IF EXISTS havora_retention_delete;
+DROP TRIGGER IF EXISTS havora_rcpt_delete;
+DROP TRIGGER IF EXISTS havora_attachment_delete;
+DELIMITER //
+CREATE TRIGGER havora_retention_insert BEFORE INSERT ON metadata FOR EACH ROW
+BEGIN
+  SET NEW.retained = GREATEST(NEW.retained, {floor.format(arrived='NEW.arrived')});
+END//
+CREATE TRIGGER havora_retention_update BEFORE UPDATE ON metadata FOR EACH ROW
+BEGIN
+  IF NEW.arrived <> OLD.arrived OR NEW.digest <> OLD.digest OR NEW.bodydigest <> OLD.bodydigest
+     OR NEW.piler_id <> OLD.piler_id OR NEW.message_id <> OLD.message_id THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'havora: Metadaten archivierter Mails sind unveraenderbar';
+  END IF;
+  SET NEW.retained = GREATEST(NEW.retained, {floor.format(arrived='OLD.arrived')});
+  IF NEW.deleted <> 0 AND OLD.deleted = 0 AND NEW.retained > UNIX_TIMESTAMP() THEN
+    {running};
+  END IF;
+END//
+CREATE TRIGGER havora_retention_delete BEFORE DELETE ON metadata FOR EACH ROW
+BEGIN
+  IF OLD.retained > UNIX_TIMESTAMP() THEN
+    {running};
+  END IF;
+END//
+CREATE TRIGGER havora_rcpt_delete BEFORE DELETE ON rcpt FOR EACH ROW
+BEGIN
+  IF EXISTS (SELECT 1 FROM metadata WHERE id = OLD.id AND retained > UNIX_TIMESTAMP()) THEN
+    {running};
+  END IF;
+END//
+CREATE TRIGGER havora_attachment_delete BEFORE DELETE ON attachment FOR EACH ROW
+BEGIN
+  IF EXISTS (SELECT 1 FROM metadata WHERE piler_id = OLD.piler_id AND retained > UNIX_TIMESTAMP()) THEN
+    {running};
+  END IF;
+END//
+DELIMITER ;
+UPDATE metadata SET retained = GREATEST(retained, {floor.format(arrived='arrived')});
+"""
+
+
+# Rechte von piler (WebUI, Daemon, pilerpurge): kein DROP, kein TRIGGER, keine
+# Rechte an anderen Datenbanken; Schema-Änderungen nur als root (setup)
+GRANTS = """
+REVOKE ALL PRIVILEGES ON piler.* FROM 'piler'@'%';
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, SHOW VIEW,
+      CREATE VIEW, INDEX, CREATE, ALTER ON piler.* TO 'piler'@'%';
+FLUSH PRIVILEGES;
+"""
+
+# Lokale Konten des WebUI (admin, auditor mit bekannten Vorgabe-Passwörtern):
+# Passwort unbrauchbar machen; Anmeldung nur per SSO
+LOCK_LOCAL = "UPDATE user SET password = '!havora-sso-only' WHERE password <> '!havora-sso-only';\n"
+
+
+def samba(*args, check=True):
+    return subprocess.run([SAMBA_EXEC, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          check=check, timeout=120)
+
+
+def ensure_groups(c):
+    created = []
+    for key, description in (("auditor_group", "Havora: Prüfer im Mailarchiv (sehen alle archivierten Mails)"),
+                             ("admin_group", "Havora: Verwaltung des Mailarchivs (Einstellungen, keine Mails)")):
+        group = c[key]
+        if samba("samba-tool", "group", "show", group, check=False).returncode != 0:
+            samba("samba-tool", "group", "add", group, "--description", description)
+            created.append(group)
+    return created
+
+
+def copy_dc_ca():
+    target = HOME / "tls" / "dc-ca.pem"
+    if not DC_CA.is_file():
+        raise Fail(f"{DC_CA} fehlt (havora-identity eingerichtet?)")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    data = DC_CA.read_bytes()
+    if target.is_file() and target.read_bytes() == data:
+        return False
+    tmp = target.with_suffix(".tmp")
+    tmp.write_bytes(data)
+    pw = pwd.getpwnam(USER)
+    os.chown(tmp, pw.pw_uid, pw.pw_gid)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, target)
+    return True
+
+
+def cmd_setup(args):
+    """Einrichten, soweit möglich. Fehlt noch etwas (DC, Datenbank beim ersten
+    apply: die Container starten erst danach), endet es mit 0 und Zustand
+    „ausstehend“; der Timer versucht es alle 10 Minuten erneut (--strict: Exit 1)."""
+    c = conf()
+    result = {"time": time.time(), "steps": [], "pending": None}
+    previous = {}
+    try:
+        previous = json.loads((STATE / "setup.json").read_text())
+    except (OSError, ValueError):
+        pass
+    try:
+        if copy_dc_ca():
+            result["steps"].append("CA des DC übernommen")
+        created = ensure_groups(c)
+        if created:
+            result["steps"].append("AD-Gruppen angelegt: " + ", ".join(created))
+        wait_for_schema(args.timeout)
+        triggers = {r[0] for r in rows("SELECT TRIGGER_NAME FROM information_schema.TRIGGERS "
+                                       "WHERE TRIGGER_SCHEMA = 'piler' AND TRIGGER_NAME LIKE 'havora_%';")}
+        statements = GRANTS + LOCK_LOCAL + (
+            f"UPDATE `option` SET `value` = '{1 if c['purge_expired'] else 0}' WHERE `key` = 'enable_purge';\n")
+        # Trigger (und die Frist aller Mails) nur neu, wenn sie fehlen oder sich die Frist geändert hat:
+        # das UPDATE über alle Mails kostet bei großen Archiven Zeit
+        if len(triggers) < 5 or previous.get("retention_years") != c["retention_years"]:
+            statements = retention_sql(c["retention_years"]) + statements
+            result["steps"].append(f"Aufbewahrung {c['retention_years']} Jahre ab Jahresende (Trigger)")
+        sql(statements)
+        result["steps"].append("Rechte von piler, lokale Konten gesperrt, Löschen nach Ablauf "
+                               + ("an" if c["purge_expired"] else "aus"))
+    except (Fail, subprocess.SubprocessError, OSError) as e:
+        result["pending"] = str(e)
+        # seit wann ununterbrochen ausstehend (Status warnt erst nach 30 min)
+        result["pending_since"] = previous.get("pending_since") if previous.get("pending") else time.time()
+        result["retention_years"] = previous.get("retention_years")
+        save("setup.json", result)
+        log(f"noch nicht vollständig eingerichtet, später erneut: {e}")
+        return 1 if args.strict else 0
+    result["retention_years"] = c["retention_years"]
+    result["purge_expired"] = c["purge_expired"]
+    save("setup.json", result)
+    for step in result["steps"]:
+        log(step)
+    return 0
+
+
+# --- verify -----------------------------------------------------------------
+
+def in_piler(script, timeout=7200):
+    """Shell im Container havora-archive-piler als Nutzer piler."""
+    return podman("exec", PILER, "su", "-s", "/bin/sh", "piler", "-c", script, check=False, timeout=timeout)
+
+
+def cmd_verify(args):
+    work = f"/var/piler/export/.verify-{int(time.time())}"
+    started = time.time()
+    total = int(rows("SELECT COUNT(*) FROM metadata WHERE deleted = 0;")[0][0])
+    done = in_piler(f"mkdir -p {work} && cd {work} && pilerexport -A -D 100000; rc=$?; "
+                    f"cd / && rm -rf {work}; exit $rc")
+    out = (done.stdout + done.stderr).decode(errors="replace")
+    failed = sorted(set(re.findall(r"verification FAILED\. (\d+)\.eml", out)))
+    exported = re.findall(r"exported:\s+(\d+)", out)
+    checked = int(exported[-1]) if exported else 0
+    result = {"time": time.time(), "duration": round(time.time() - started, 1), "total": total,
+              "checked": checked, "failed": [int(i) for i in failed], "exit": done.returncode}
+    if done.returncode not in (0, 1) and not failed:
+        result["error"] = out.strip()[-300:]
+    save("verify.json", result)
+    if failed:
+        log(f"FEHLER: {len(failed)} von {total} Mails verändert oder nicht lesbar (ID {', '.join(failed[:20])})")
+        return 2
+    if checked < total:
+        log(f"FEHLER: nur {checked} von {total} Mails geprüft")
+        return 2
+    log(f"OK: {checked} Mails entschlüsselt, SHA-256 stimmt ({result['duration']} s)")
+    return 0
+
+
+# --- export -----------------------------------------------------------------
+
+def date_arg(text):
+    return datetime.date.fromisoformat(text)
+
+
+def cmd_export(args):
+    if args.address and not ADDRESS.match(args.address):
+        raise Fail(f"ungültige Adresse: {args.address}")
+    start, stop = args.date_from, args.date_to
+    if stop < start:
+        raise Fail("--to liegt vor --from")
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    out = Path(args.out or f"/srv/hv/archive/export/havora-archiv-export-{stamp}.zip")
+    work_host = HOME / "export" / "data" / f".export-{stamp}"
+    work = f"/var/piler/export/.export-{stamp}"
+    flags = f"-a {start:%Y.%m.%d} -b {stop:%Y.%m.%d} -D 1000000"
+    if args.address:
+        flags += f" -r '{args.address}'"
+    done = in_piler(f"mkdir -p {work} && cd {work} && pilerexport {flags}")
+    text = (done.stdout + done.stderr).decode(errors="replace")
+    try:
+        if "verification FAILED" in text:
+            raise Fail("Prüfsumme stimmt bei mindestens einer Mail nicht (havora-archive verify): " +
+                       ", ".join(re.findall(r"FAILED\. (\S+)", text)[:10]))
+        files = sorted(work_host.rglob("*.eml"), key=lambda p: int(p.stem))
+        ids = [p.stem for p in files]
+        meta = {}
+        if ids:
+            query = ("SELECT m.id, m.piler_id, m.message_id, m.arrived, m.sent, m.`from`, "
+                     "GROUP_CONCAT(r.`to` SEPARATOR ' '), REPLACE(REPLACE(CAST(m.subject AS CHAR), '\\t', ' '), '\\n', ' '), "
+                     "m.digest, m.retained FROM metadata m LEFT JOIN rcpt r ON r.id = m.id "
+                     f"WHERE m.id IN ({','.join(str(int(i)) for i in ids)}) GROUP BY m.id;")
+            for r in rows(query):
+                meta[r[0]] = r
+        out.parent.mkdir(parents=True, exist_ok=True)
+        sums = []
+        index = io.StringIO()
+        w = csv.writer(index, delimiter=";", lineterminator="\r\n")
+        w.writerow(["datei", "archiv_id", "piler_id", "message_id", "eingang_utc", "gesendet_utc", "absender",
+                    "empfaenger", "betreff", "sha256_archiv", "sha256_datei", "aufbewahrung_bis_utc"])
+        utc = lambda ts: datetime.datetime.fromtimestamp(int(ts), datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")  # noqa: E731
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+            for p in files:
+                data = p.read_bytes()
+                name = f"mails/{int(p.stem):010d}.eml"
+                digest = hashlib.sha256(data).hexdigest()
+                z.writestr(name, data)
+                sums.append(f"{digest}  {name}")
+                m = meta.get(p.stem, [p.stem] + [""] * 9)
+                w.writerow([name, m[0], m[1], m[2], utc(m[3]) if m[3] else "", utc(m[4]) if m[4] else "",
+                            m[5], m[6], m[7], m[8], digest, utc(m[9]) if m[9] else ""])
+            z.writestr("index.csv", index.getvalue().encode("utf-8-sig"))
+            sums.append(f"{hashlib.sha256(index.getvalue().encode('utf-8-sig')).hexdigest()}  index.csv")
+            readme = (
+                "Export aus dem Mailarchiv (Havora Workspace, havora-archive auf Basis von mailpiler)\n"
+                f"Erstellt: {datetime.datetime.now().astimezone():%Y-%m-%d %H:%M:%S %z}\n"
+                f"Zeitraum (Eingang): {start} bis {stop}\n"
+                f"Adresse: {args.address or 'alle'}\n"
+                f"Anzahl Mails: {len(files)}\n\n"
+                "mails/: je Mail eine Datei im Format RFC 5322 (EML), wie archiviert. Vorangestellt\n"
+                "  X-Piler-Envelope-To (Envelope-Empfänger, auch Bcc) und X-Havora-Journal\n"
+                "  (Envelope-Absender, Eingang beim Mailserver).\n"
+                "index.csv: Metadaten je Mail (Semikolon, UTF-8); sha256_archiv ist die beim\n"
+                "  Archivieren gespeicherte Prüfsumme, sha256_datei die der Datei im Export.\n"
+                "SHA256SUMS: Prüfsummen aller Dateien (sha256sum -c SHA256SUMS).\n")
+            z.writestr("LIESMICH.txt", readme)
+            sums.append(f"{hashlib.sha256(readme.encode()).hexdigest()}  LIESMICH.txt")
+            z.writestr("SHA256SUMS", "\n".join(sums) + "\n")
+        os.chmod(out, 0o600)
+        digest = hashlib.sha256(out.read_bytes()).hexdigest()
+        log(f"Export: {out} ({len(files)} Mails), SHA-256 {digest}")
+        save("export.json", {"time": time.time(), "file": str(out), "count": len(files), "sha256": digest,
+                             "from": str(start), "to": str(stop), "address": args.address})
+        return 0
+    finally:
+        in_piler(f"rm -rf {work}")
+        if work_host.exists():
+            shutil.rmtree(work_host, ignore_errors=True)
+
+
+# --- legal hold ---------------------------------------------------------------
+
+def cmd_legal_hold(args):
+    if args.action == "list":
+        for (email,) in rows("SELECT email FROM legal_hold ORDER BY email;"):
+            print(email)
+        return 0
+    if not args.address or not ADDRESS.match(args.address):
+        raise Fail("Adresse fehlt oder ist ungültig")
+    a = args.address.lower()
+    if args.action == "add":
+        sql(f"INSERT INTO legal_hold (email) SELECT '{a}' FROM DUAL "
+            f"WHERE NOT EXISTS (SELECT 1 FROM legal_hold WHERE email = '{a}');\n")
+        log(f"Legal Hold für {a}: Mails von und an diese Adresse werden nicht gelöscht")
+    else:
+        sql(f"DELETE FROM legal_hold WHERE email = '{a}';\n")
+        log(f"Legal Hold für {a} aufgehoben")
+    return 0
+
+
+# --- info ---------------------------------------------------------------------
+
+def info():
+    (total, last, oldest, minimum, expired) = rows(
+        "SELECT COUNT(*), IFNULL(MAX(arrived), 0), IFNULL(MIN(arrived), 0), IFNULL(MIN(retained), 0), "
+        "IFNULL(SUM(retained < UNIX_TIMESTAMP()), 0) FROM metadata WHERE deleted = 0;")[0]
+    triggers = sorted(r[0] for r in rows(
+        "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = 'piler' "
+        "AND TRIGGER_NAME LIKE 'havora_%';"))
+    (purge,) = rows("SELECT IFNULL((SELECT `value` FROM `option` WHERE `key` = 'enable_purge'), '0');")[0]
+    holds = int(rows("SELECT COUNT(*) FROM legal_hold;")[0][0])
+    (local_open,) = rows("SELECT COUNT(*) FROM user WHERE password <> '!havora-sso-only';")[0]
+    (short,) = rows("SELECT COUNT(*) FROM metadata WHERE deleted = 0 AND retained < "
+                    f"UNIX_TIMESTAMP(MAKEDATE(YEAR(FROM_UNIXTIME(arrived)) + {int(conf()['retention_years'])} + 1, 1));")[0]
+    return {"total": int(total), "last_arrived": int(last), "oldest_arrived": int(oldest),
+            "min_retained": int(minimum), "expired": int(expired or 0), "triggers": triggers,
+            "purge_enabled": purge == "1", "legal_holds": holds, "local_accounts_open": int(local_open),
+            "retention_too_short": int(short)}
+
+
+def cmd_info(args):
+    print(json.dumps(info(), indent=1))
+    return 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="havora-archive", description=__doc__.split("\n")[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("setup", help="CA des DC, AD-Gruppen, Schutz der Datenbank")
+    s.add_argument("--timeout", type=int, default=60, help="Warten auf die Datenbank (Sekunden)")
+    s.add_argument("--strict", action="store_true", help="Exit 1, wenn noch etwas fehlt")
+    sub.add_parser("verify", help="Integrität aller Mails prüfen")
+    e = sub.add_parser("export", help="Export für die Betriebsprüfung (Z3)")
+    e.add_argument("--from", dest="date_from", type=date_arg, required=True)
+    e.add_argument("--to", dest="date_to", type=date_arg, required=True)
+    e.add_argument("--address", help="nur Mails von bzw. an diese Adresse")
+    e.add_argument("--out", help="Zieldatei (Vorgabe /srv/hv/archive/export/…zip)")
+    lh = sub.add_parser("legal-hold", help="Legal Hold für Adressen")
+    lh.add_argument("action", choices=["list", "add", "remove"])
+    lh.add_argument("address", nargs="?")
+    sub.add_parser("info", help="Kennzahlen als JSON")
+    args = p.parse_args(argv)
+    if os.geteuid() != 0:
+        print("havora-archive: nur als root", file=sys.stderr)
+        return 1
+    try:
+        return {"setup": cmd_setup, "verify": cmd_verify, "export": cmd_export,
+                "legal-hold": cmd_legal_hold, "info": cmd_info}[args.cmd](args)
+    except (Fail, subprocess.SubprocessError, OSError, KeyError, ValueError) as e:
+        print(f"havora-archive: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

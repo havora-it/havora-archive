@@ -1,0 +1,49 @@
+#!/bin/sh
+# Lint, Tests, Paketbau und Installationstest in Debian (als root, verändert
+# das System: nur in einem Wegwerf-Container). Aufruf aus
+# tests/run-in-container.sh (podman) oder direkt im CI-Container.
+# $1: Quellverzeichnis (Standard: dieses Repo)
+set -eu
+src=$(cd "${1:-$(dirname "$0")/..}" && pwd)
+apt-get update -qq
+DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends \
+	build-essential shellcheck pyflakes3 gitleaks python3-pytest python3-jinja2 python3-jsonschema \
+	python3-yaml debhelper devscripts lintian fakeroot php-cli systemd >/dev/null
+cp -a "$src" /build && cd /build
+sh tests/lint.sh
+# PHP-Syntax der gerenderten config-site.php (php -l)
+python3 - <<'PY'
+import sys
+sys.path.insert(0, "tests")
+import test_module
+open("/tmp/config-site.php", "w").write(test_module.render("config-site.php.j2"))
+PY
+php -l /tmp/config-site.php
+python3 -m pytest -q -p no:cacheprovider tests
+dpkg-buildpackage -us -uc -b >/dev/null
+lintian --fail-on error,warning ../havora-archive_*.deb
+# Platzhalter für havora-core, havora-host, havora-identity, havora-proxy
+# (eigene Repos) und podman (der Installationstest startet keinen
+# Container). Version ist die Mindestversion aus debian/control
+for p in havora-core havora-host havora-identity havora-proxy podman; do
+	v=$(sed -n "s/.*$p (>= \([^)]*\)).*/\1/p" debian/control | head -n1)
+	mkdir -p /tmp/$p/DEBIAN
+	printf "Package: %s\nVersion: %s\nArchitecture: all\nMaintainer: Test <test@example.org>\nDescription: Platzhalter\n" $p "${v:-0.0.0}" > /tmp/$p/DEBIAN/control
+	dpkg-deb -b /tmp/$p /tmp/$p.deb >/dev/null
+done
+DEBIAN_FRONTEND=noninteractive apt-get install -qq -y /tmp/havora-core.deb /tmp/havora-host.deb \
+	/tmp/havora-identity.deb /tmp/havora-proxy.deb /tmp/podman.deb >/dev/null
+DEBIAN_FRONTEND=noninteractive apt-get install -qq -y ../havora-archive_*.deb >/dev/null
+m=/usr/share/havora/modules/archive
+for f in module.yaml schema.json bin/status container/piler-start container/journal.py \
+	quadlet/havora-archive.pod quadlet/havora-archive-piler.container quadlet/havora-archive-journal.container \
+	templates/piler.conf.j2 templates/config-site.php.j2 templates/archive.nft.j2; do
+	test -f "$m/$f"
+done
+test -x $m/bin/status && test -x $m/container/piler-start && test -x $m/container/journal.py
+test -x /usr/sbin/havora-archive
+u=/usr/lib/systemd/system
+systemd-analyze verify $u/havora-archive-setup.service $u/havora-archive-setup.timer \
+	$u/havora-archive-setup-refresh.service $u/havora-archive-verify.service $u/havora-archive-verify.timer
+havora-archive --help >/dev/null
+echo "Installationstest OK"

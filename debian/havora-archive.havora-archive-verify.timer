@@ -1,0 +1,11 @@
+[Unit]
+Description=Havora Workspace: Integrität des Mailarchivs wöchentlich prüfen
+Documentation=man:havora-archive(8)
+
+[Timer]
+OnCalendar=Sun *-*-* 03:30
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

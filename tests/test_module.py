@@ -1,0 +1,262 @@
+"""Modul archive: Vertrag, Schema, Templates und Quadlets.
+
+Rendert wie havora-core (Jinja2, StrictUndefined, gleiche Globals), aber
+ohne dessen Paket: Die CI darf das private freehold-core nicht lesen.
+"""
+import configparser
+import copy
+import json
+import re
+from pathlib import Path
+
+import jinja2
+import jsonschema
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+MODULE = ROOT / "module"
+META = yaml.safe_load((MODULE / "module.yaml").read_text())
+SCHEMA = json.loads((MODULE / "schema.json").read_text())
+ARCHIVE_DEFAULTS = {"retention_years": 10, "purge_expired": False, "system_mail": False, "public": True,
+                    "auditor_group": "havora-archive-auditors", "admin_group": "havora-archive-admins",
+                    "max_message_size_mb": 100, "monitoring": {"max_quiet_hours": 72}, "log_level": "info"}
+CONFIG = {
+    "customer": {"id": "muster", "name": "Muster & Söhne", "timezone": "Europe/Berlin", "locale": "de_DE"},
+    "domain": {"primary": "muster.de", "hostnames": {}},
+    "access": {"wireguard": {"address": "10.77.0.1/24"}, "internal_networks": ["192.168.10.0/24"]},
+    "identity": {"realm": "AD.MUSTER.DE"},
+    "proxy": {},
+    "mail": {},
+    "archive": dict(ARCHIVE_DEFAULTS),
+}
+RULES = ("Notify=healthy", "HealthOnFailure=kill", "Restart=on-failure", "RestartSec=10s", "MemoryHigh=",
+         "MemoryMax=", "HealthCmd=")
+CONTAINERS = ["havora-archive-db.container", "havora-archive-index.container", "havora-archive-piler.container",
+              "havora-archive-journal.container"]
+
+
+def env(directory, config):
+    def hostname(name):
+        return f"{config['domain']['hostnames'].get(name, name)}.{config['domain']['primary']}"
+
+    def ldap_account(name=None):
+        realm = config["identity"]["realm"].lower()
+        base = ",".join(f"DC={p}" for p in realm.split("."))
+        return {"user": "havora-ldap-archive", "dn": f"CN=havora-ldap-archive,CN=Users,{base}",
+                "password": "geheim-ldap_archive", "uri": f"ldaps://dc.{realm}"}
+
+    e = jinja2.Environment(loader=jinja2.FileSystemLoader(str(directory)), undefined=jinja2.StrictUndefined,
+                           keep_trailing_newline=True, autoescape=False)
+    e.globals.update(config=config, module=META, home="/srv/hv/archive", hostname=hostname,
+                     secret=lambda name: f"geheim-{name}", ldap_account=ldap_account)
+    return e
+
+
+def render(name, config=None, quadlet=False):
+    return env(MODULE / ("quadlet" if quadlet else "templates"), config or CONFIG).get_template(name).render()
+
+
+def condition(text, config):
+    return bool(env(MODULE, config).compile_expression(text)())
+
+
+def configured(**archive):
+    config = copy.deepcopy(CONFIG)
+    config["archive"].update(archive)
+    return config
+
+
+def ini(text):
+    parser = configparser.ConfigParser(strict=False, interpolation=None)
+    parser.optionxform = str
+    parser.read_string(text)
+    return parser
+
+
+def piler_conf(config=None):
+    values = {}
+    for line in render("piler.conf.j2", config).splitlines():
+        if not line or line.startswith(";"):
+            continue
+        key, sep, value = line.partition("=")
+        assert sep and key not in values, line
+        values[key] = value
+    return values
+
+
+def test_module_contract():
+    assert META["name"] == "archive" and META["package"] == "havora-archive" and META["tier"] == "optional"
+    assert META["user"] == "hv-archive"
+    assert META["requires"] == ["host", "identity", "proxy"]
+    assert META["hostnames"] == ["archive"]
+    assert META["ldap_accounts"] == [{"name": "archive"}]
+    datasets = {d["name"]: d.get("properties", {}) for d in META["datasets"]}
+    assert datasets == {"archive": {}, "archive/store": {}, "archive/db": {"recordsize": "16K"},
+                        "archive/index": {"recordsize": "16K"}, "archive/export": {"recordsize": "1M"}}
+    assert {s["name"]: s["type"] for s in META["secrets"]} == {
+        "archive_db_root": "password", "archive_db": "password", "archive_journal": "token"}
+    assert META["healthchecks"] == [c.removesuffix(".container") for c in CONTAINERS]
+    templates = MODULE / "templates"
+    assert {e["template"] for e in META["files"]} == {p.name for p in templates.iterdir()}
+    assert [q["file"] for q in META["quadlets"]] == ["havora-archive.pod"] + CONTAINERS
+    assert {p.name for p in (MODULE / "quadlet").iterdir()} == {"havora-archive.pod", *CONTAINERS}
+    assert META["enable"] == ["havora-archive-setup.service", "havora-archive-setup.timer",
+                              "havora-archive-verify.timer"]
+    assert META["status_checks"] == [{"run": "bin/status"}]
+
+
+def test_module_yaml_fields():
+    allowed = {"name", "package", "tier", "user", "subids", "datasets", "requires", "publish", "hostnames",
+               "ldap_accounts", "secrets", "healthchecks", "notices", "files", "quadlets", "enable",
+               "status_checks"}
+    assert set(META) <= allowed
+    for notice in META["notices"]:
+        assert set(notice) <= {"when", "path", "message", "level"} and re.fullmatch(r"[a-z0-9_/-]+", notice["path"])
+    for entry in META["files"]:
+        assert set(entry) <= {"template", "dest", "mode", "owner", "when", "reload", "check", "restart"}
+
+
+def test_schema_defaults_and_limits():
+    validator = jsonschema.Draft202012Validator(SCHEMA["properties"]["archive"])
+    props = SCHEMA["properties"]["archive"]["properties"]
+    assert {k: v["default"] for k, v in props.items()} == {**ARCHIVE_DEFAULTS, "monitoring": {}}
+    assert props["monitoring"]["properties"]["max_quiet_hours"]["default"] == 72
+    validator.validate({})
+    for bad in ({"retention_years": 5}, {"retention_years": 31}, {"auditor_group": "a,b"}, {"unbekannt": 1},
+                {"max_message_size_mb": 5}):
+        with pytest.raises(jsonschema.ValidationError):
+            validator.validate(bad)
+
+
+def test_files_secrets_only_in_private_files():
+    files = {e["template"]: e for e in META["files"]}
+    for name in ("piler.conf.j2", "config-site.php.j2", "piler.env.j2", "db.env.j2", "journal.env.j2"):
+        assert files[name]["mode"] == "0600" and files[name]["owner"] == "hv-archive", name
+        assert "geheim-" in render(name), name
+    for name in ("piler-nginx.conf.j2", "ldap.conf.j2", "manticore.conf.j2", "mariadb.cnf.j2", "archive.json.j2",
+                 "proxy.caddy.j2", "archive.nft.j2"):
+        assert "geheim-" not in render(name), name
+    for q in ["havora-archive.pod"] + CONTAINERS:
+        assert "geheim-" not in render(q, quadlet=True), "Quadlets sind für alle lesbar"
+    assert files["proxy.caddy.j2"]["dest"] == "/etc/havora/proxy.d/archive.caddy"
+    assert files["archive.nft.j2"]["dest"] == "/etc/havora/firewall.d/50-archive.nft"
+    assert files["archive.json.j2"]["restart"] is True
+
+
+def test_quadlet_rules():
+    for name in CONTAINERS:
+        text = render(name, quadlet=True)
+        for rule in RULES:
+            assert rule in text, f"{name}: {rule} fehlt"
+        c = ini(text)["Container"]
+        assert c["ContainerName"] == name.removesuffix(".container")
+        assert c["Pod"] == "havora-archive.pod"
+        assert c["AutoUpdate"] == "registry" and c["LogDriver"] == "journald"
+        assert c["DropCapability"] == "all" and c["NoNewPrivileges"] == "true"
+        assert re.fullmatch(r"registry\.havora-it\.de/havora-archive/(piler|mariadb|manticore):\d+\.\d+", c["Image"])
+        assert "PublishPort" not in text, "Ports nur am Pod"
+    pod = render("havora-archive.pod", quadlet=True)
+    ports = re.findall(r"^PublishPort=(.*)$", pod, re.MULTILINE)
+    assert ports == ["127.0.0.1:18090:80/tcp", "127.0.0.1:7358:7358/tcp"]
+    assert "AddHost=dc.ad.muster.de:169.254.1.3" in pod
+    assert ini(render("havora-archive-journal.container", quadlet=True))["Container"]["ReadOnly"] == "true"
+
+
+def test_piler_conf_gobd():
+    c = piler_conf()
+    assert c["process_rcpt_to_addresses"] == "1", "Envelope-Empfänger (Bcc)"
+    assert c["archive_emails_not_having_message_id"] == "1" and c["min_message_size"] == "1"
+    assert c["encrypt_messages"] == "1"
+    assert c["security_header"] == "X-Havora-Journal-Token: geheim-archive_journal"
+    assert c["default_retention_days"] == "3650"
+    assert c["mysqlhost"] == "127.0.0.1" and c["mysqlpwd"] == "geheim-archive_db" and c["mysqlsocket"] == ""
+    assert c["max_message_size"] == "100000000" and c["rtindex"] == "1"
+    assert c["hostid"].endswith(".invalid")
+    assert piler_conf(configured(retention_years=6))["default_retention_days"] == "2190"
+
+
+def test_config_site_sso_only():
+    php = render("config-site.php.j2")
+    assert php.startswith("<?php\n")
+    expect = {"ENABLE_SSO_LOGIN": "1", "ENABLE_LDAP_AUTH": "0", "ENABLE_IMAP_AUTH": "0", "ENABLE_DELETE": "0",
+              "ENABLE_GOOGLE_AUTHENTICATOR": "0", "PASSWORD_CHANGE_ENABLED": "0", "ADMIN_CAN_POWER_SEARCH": "0",
+              "LDAP_MAIL_ATTR": "'mail'", "LDAP_HOST": "'ldaps://dc.ad.muster.de:10636'",
+              "LDAP_BASE_DN": "'DC=ad,DC=muster,DC=de'", "HEADER_LINE_TO_HIDE": "'X-Havora-Journal'",
+              "LDAP_AUDITOR_MEMBER_DN": "'CN=havora-archive-auditors,CN=Users,DC=ad,DC=muster,DC=de'",
+              "LDAP_ADMIN_MEMBER_DN": "'CN=havora-archive-admins,CN=Users,DC=ad,DC=muster,DC=de'",
+              "SITE_URL": "'https://' . $config[SITE_NAME_CONST] . $config['PATH_PREFIX']",
+              "DB_PASSWORD": "'geheim-archive_db'", "LDAP_HELPER_PASSWORD": "'geheim-ldap_archive'"}
+    for key, value in expect.items():
+        assert f"$config['{key}'] = {value};" in php, key
+    assert "$config[SITE_NAME_CONST] = 'archive.muster.de';" in php
+    assert "$config['PROVIDED_BY'] = 'Muster & Söhne';" in php
+    # Sitzung an Remote-User gebunden
+    assert "$_SESSION['havora_sso'] !== $havora_sso" in php and "session_regenerate_id(true)" in php
+    # Wiederherstellen über Stalwart nur mit havora-mail
+    assert "$config['SMARTHOST'] = '169.254.1.3';" in php
+    without = copy.deepcopy(CONFIG)
+    del without["mail"]
+    assert "$config['SMARTHOST'] = '';" in render("config-site.php.j2", without)
+
+
+def test_nginx_remote_user_and_no_local_login():
+    conf = render("piler-nginx.conf.j2")
+    assert "fastcgi_param REMOTE_USER $http_remote_user;" in conf
+    assert 'location = /login.php { return 403' in conf
+    assert 'if ($arg_route = "login/login") { return 403' in conf
+    assert "rewrite /login.php" not in conf and "rewrite /google.php" not in conf
+    assert "listen 80 default_server;" in conf
+
+
+def test_proxy_route_with_authelia():
+    assert "import havora-route-auth archive.muster.de public 127.0.0.1:18090" in render("proxy.caddy.j2")
+    assert "havora-route-auth archive.muster.de internal 127.0.0.1:18090" in render("proxy.caddy.j2",
+                                                                                     configured(public=False))
+    config = copy.deepcopy(CONFIG)
+    config["domain"]["hostnames"] = {"archive": "archiv"}
+    assert "archiv.muster.de" in render("proxy.caddy.j2", config)
+
+
+def test_firewall_restricts_local_ports():
+    nft = render("archive.nft.j2")
+    assert 'tcp dport 18090 ct state new meta skuid != { "hv-proxy", "root" }' in nft
+    assert 'tcp dport 7358 ct state new meta skuid != { "hv-mail", "root" }' in nft
+    without = copy.deepcopy(CONFIG)
+    del without["mail"]
+    assert 'tcp dport 7358 ct state new meta skuid != "root"' in render("archive.nft.j2", without)
+    rules = [l for l in nft.splitlines() if l.startswith("add rule")]
+    assert len(rules) == 2 and all(r.startswith('add rule inet host output oifname "lo"') for r in rules)
+
+
+def test_env_files_format():
+    for name in ("db.env.j2", "piler.env.j2", "journal.env.j2"):
+        for line in render(name).splitlines():
+            if not line or line.startswith("#"):
+                continue
+            key, sep, value = line.partition("=")
+            assert sep and re.fullmatch(r"[A-Z][A-Z0-9_]*", key) and value == value.strip(), line
+    assert "HAVORA_JOURNAL_PILER=127.0.0.1:25" in render("journal.env.j2")
+
+
+def test_archive_json():
+    data = json.loads(render("archive.json.j2"))
+    assert data == {"retention_years": 10, "purge_expired": False, "auditor_group": "havora-archive-auditors",
+                    "admin_group": "havora-archive-admins", "monitoring": {"max_quiet_hours": 72},
+                    "realm": "ad.muster.de", "hostname": "archive.muster.de"}
+
+
+def test_notices():
+    notices = {n["path"]: n for n in META["notices"]}
+    assert condition(notices["archive"]["when"], {k: v for k, v in CONFIG.items() if k != "mail"})
+    assert not condition(notices["archive"]["when"], CONFIG)
+    assert condition(notices["archive/purge_expired"]["when"], configured(purge_expired=True))
+    assert not condition(notices["archive/purge_expired"]["when"], CONFIG)
+    assert condition(notices["archive/public"]["when"], configured(public=False))
+
+
+def test_manticore_only_loopback():
+    conf = render("manticore.conf.j2")
+    listens = re.findall(r"^\s*listen\s*=\s*(\S+)", conf, re.MULTILINE)
+    assert listens and all(l.startswith("127.0.0.1:") for l in listens)
+    assert {"piler1", "tag1", "note1", "audit1"} <= set(re.findall(r"^index (\w+)", conf, re.MULTILINE))

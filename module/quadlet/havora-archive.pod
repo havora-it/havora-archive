@@ -1,0 +1,20 @@
+{%- set realm = config.identity.realm | lower -%}
+# Gemeinsames Netz von havora-archive: mailpiler, MariaDB und Manticore
+# teilen einen Netz-Namespace und sprechen über 127.0.0.1 miteinander.
+# Auf dem Host nur 127.0.0.1: WebUI 18090 für havora-proxy und Milter 7358
+# der Journal-Brücke für Stalwart (havora-mail); piler-smtp bleibt im Pod.
+# Die Host-Firewall lässt Verbindungen dorthin nur von hv-proxy bzw. hv-mail
+# (und root) zu (50-archive.nft).
+[Unit]
+Description=Havora: Netz von havora-archive (Mailarchiv)
+
+[Pod]
+PodName=havora-archive
+# 169.254.1.3 ist 127.0.0.1 des Hosts: LDAPS des DC (havora-identity,
+# 127.0.0.1:10636) unter seinem Namen (Zertifikat) und Stalwart
+# (Wiederherstellen per Mail)
+Network=pasta:--map-host-loopback,169.254.1.3
+AddHost=dc.{{ realm }}:169.254.1.3
+PodmanArgs=--share=net
+PublishPort=127.0.0.1:18090:80/tcp
+PublishPort=127.0.0.1:7358:7358/tcp

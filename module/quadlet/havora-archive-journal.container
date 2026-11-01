@@ -1,0 +1,45 @@
+# Journal-Brücke (container/journal.py): Milter für Stalwart (havora-mail).
+# Jede Mail, die Stalwart in der DATA-Stufe annimmt, geht mit Envelope
+# (auch Bcc) an piler-smtp im selben Pod; fällt piler aus, in den Spool
+# (%h/state/spool) und später nach. Auf dem Host 127.0.0.1:7358 (Pod),
+# Verbindungen dorthin lässt die Host-Firewall nur von hv-mail (Stalwart)
+# und root zu. Gleiches Image wie mailpiler (Python 3 ist dabei).
+[Unit]
+Description=Havora: Mailarchiv, Journal-Brücke (Milter für Stalwart)
+After=network-online.target
+ConditionPathIsMountPoint=%h/store
+
+[Container]
+Image=registry.havora-it.de/havora-archive/piler:1.4
+ContainerName=havora-archive-journal
+Pod=havora-archive.pod
+Volume=%h/state:/havora/state
+Volume=/usr/share/havora/modules/archive/container:/havora/bin:ro
+Entrypoint=/usr/bin/python3
+Exec=-I /havora/bin/journal.py
+EnvironmentFile=%h/conf/journal.env
+Environment=TZ={{ config.customer.timezone }}
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=all
+LogDriver=journald
+LogOpt=tag=havora-archive-journal
+HealthCmd=/usr/bin/python3 -I /havora/bin/journal.py --check
+HealthInterval=30s
+HealthTimeout=10s
+HealthStartPeriod=60s
+HealthRetries=3
+Notify=healthy
+HealthOnFailure=kill
+AutoUpdate=registry
+
+[Service]
+ExecStartPre=mkdir -p %h/state/spool
+Restart=on-failure
+RestartSec=10s
+TimeoutStartSec=600
+MemoryHigh=192M
+MemoryMax=256M
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,6 @@
+# Von havora verwaltet (Modul archive) – nicht von Hand ändern.
+# Mailarchiv (WebUI von mailpiler) mit Anmeldung über Authelia (2FA) davor;
+# Remote-User setzt Caddy aus der Antwort von Authelia, ein vom Client
+# mitgeschickter Kopf wird ersetzt bzw. entfernt (forward_auth).
+# Schnittstelle: README von havora-proxy
+import havora-route-auth {{ hostname('archive') }} {{ 'public' if config.archive.public else 'internal' }} 127.0.0.1:18090

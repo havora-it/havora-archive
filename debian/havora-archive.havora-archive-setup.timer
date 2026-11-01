@@ -1,0 +1,11 @@
+[Unit]
+Description=Havora Workspace: Mailarchiv-Einrichtung alle 10 Minuten nachziehen
+Documentation=man:havora-archive(8)
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=10min
+Unit=havora-archive-setup-refresh.service
+
+[Install]
+WantedBy=timers.target

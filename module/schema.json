@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "archive": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Mailarchiv havora-archive auf Basis von mailpiler Community Edition unter archive.<domain.primary> (übersteuerbar mit domain.hostnames.archive), ab Werk auf die GoBD ausgerichtet (ADR 0028). Jede Mail, die Stalwart (havora-mail) annimmt, kommt samt Envelope (auch Bcc) ins Archiv. Anmeldung nur per SSO über Authelia (2FA); Nutzer sehen die Mails ihrer Adressen, Prüfer (AD-Gruppe auditor_group) alle. Keine Rechtsberatung: Fristen und Verfahrensdokumentation verantwortet der Kunde.",
+      "properties": {
+        "retention_years": {
+          "type": "integer",
+          "minimum": 6,
+          "maximum": 30,
+          "default": 10,
+          "description": "Aufbewahrungsfrist in Jahren. Sie beginnt mit dem Schluss des Kalenderjahres, in dem die Mail ein- bzw. ausging (§ 147 Abs. 4 AO): Eine Mail ist bis zum 31.12. des Jahres <Eingang> + retention_years geschützt. Handels- und Geschäftsbriefe 6 Jahre, Buchungsbelege 8 bzw. 10 Jahre (§ 147 Abs. 3 AO, § 257 HGB); Standard 10 deckt alle ab. Verkürzen wirkt nicht auf schon archivierte Mails."
+        },
+        "purge_expired": {
+          "type": "boolean",
+          "default": false,
+          "description": "true: Mails nach Ablauf der Frist automatisch löschen (pilerpurge, täglich), außer bei Legal Hold. Standard false: Nichts wird gelöscht; der Kunde entscheidet über das Löschen (Datenschutz, Ablaufhemmung nach § 147 Abs. 3 AO)."
+        },
+        "system_mail": {
+          "type": "boolean",
+          "default": false,
+          "description": "true: auch Mails der Havora-Dienste archivieren (Konten havora-smtp-<modul> in Stalwart, z. B. Codes und Links von Authelia, Benachrichtigungen). Standard false: Diese Systemmails sind keine Geschäftsbriefe und enthalten Zugangsdaten."
+        },
+        "public": {
+          "type": "boolean",
+          "default": true,
+          "description": "true: archive.<domain> öffentlich, nur mit Anmeldung über Authelia (2FA), wie der Webmailer. false: nur über WireGuard und access.internal_networks."
+        },
+        "auditor_group": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9 ._-]{0,62}$",
+          "default": "havora-archive-auditors",
+          "description": "AD-Gruppe der Prüfer (Rolle auditor in mailpiler): sehen und exportieren alle archivierten Mails, etwa für die Betriebsprüfung (Z1). Nur direkte Mitglieder zählen. havora-archive setup legt die Gruppe an."
+        },
+        "admin_group": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9 ._-]{0,62}$",
+          "default": "havora-archive-admins",
+          "description": "AD-Gruppe der Verwaltung (Rolle admin in mailpiler): Einstellungen, Legal Hold, Statistik; keine Mails. Nur direkte Mitglieder zählen."
+        },
+        "max_message_size_mb": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 500,
+          "default": 100,
+          "description": "Größte Mail, die piler annimmt (MB). Muss mindestens so groß sein wie die größte Mail, die Stalwart annimmt; größere landen nicht im Archiv."
+        },
+        "monitoring": {
+          "type": "object",
+          "additionalProperties": false,
+          "default": {},
+          "properties": {
+            "max_quiet_hours": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 72,
+              "description": "Dienst Archiv auf WARN, wenn so lange keine neue Mail archiviert wurde (0: aus)."
+            }
+          }
+        },
+        "log_level": {
+          "enum": [
+            "info",
+            "debug"
+          ],
+          "default": "info"
+        }
+      }
+    }
+  }
+}

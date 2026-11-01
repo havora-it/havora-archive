@@ -1,0 +1,48 @@
+# Datenbank von mailpiler (Metadaten, Empfänger, Nutzer, Audit-Protokoll):
+# MariaDB im Pod havora-archive, nur 127.0.0.1 im Pod. mailpiler spricht
+# nur MySQL/MariaDB (C-Bibliothek libmariadb, WebUI, Manticore-Protokoll),
+# deshalb nicht das gemeinsame PostgreSQL von havora-db (ADR 0028).
+# Schutz der Aufbewahrung (Trigger) und Rechte richtet havora-archive setup
+# als root der Datenbank ein.
+[Unit]
+Description=Havora: Mailarchiv-Datenbank (MariaDB)
+After=network-online.target
+# Nur mit eingehängtem Dataset archive/db
+ConditionPathIsMountPoint=%h/db
+
+[Container]
+Image=registry.havora-it.de/havora-archive/mariadb:11.8
+ContainerName=havora-archive-db
+Pod=havora-archive.pod
+# Daten in einem Unterverzeichnis des Datasets: havora apply setzt die
+# Wurzel jedes Datasets auf hv-archive 0750, der Dienst im Container läuft
+# unter einer anderen UID
+Volume=%h/db/data:/var/lib/mysql
+Volume=%h/conf/mariadb.cnf:/etc/mysql/conf.d/havora.cnf:ro
+EnvironmentFile=%h/conf/db.env
+Environment=TZ={{ config.customer.timezone }}
+Exec=--character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci --bind-address=127.0.0.1 --skip-name-resolve
+# Entrypoint als root (Rechte am Datenverzeichnis), danach mysql (999)
+DropCapability=all
+AddCapability=CHOWN DAC_OVERRIDE FOWNER SETUID SETGID
+NoNewPrivileges=true
+LogDriver=journald
+HealthCmd=healthcheck.sh --connect --innodb_initialized
+HealthInterval=30s
+HealthTimeout=10s
+HealthStartPeriod=120s
+HealthRetries=3
+Notify=healthy
+HealthOnFailure=kill
+AutoUpdate=registry
+
+[Service]
+ExecStartPre=mkdir -p %h/conf %h/db/data
+Restart=on-failure
+RestartSec=10s
+TimeoutStartSec=600
+MemoryHigh=384M
+MemoryMax=512M
+
+[Install]
+WantedBy=default.target

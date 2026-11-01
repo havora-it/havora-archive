@@ -1,0 +1,34 @@
+# Beispiel-Antwortdatei für tests/render.py (Ausschnitt wie im E2E)
+schema_version: 1
+customer:
+  id: e2e-archive
+  name: E2E Archiv
+  contact_email: it@example.org
+  legal: {company: E2E Test, representative: Test, street: Weg 1, postal_code: "12345", city: Testheim, email: it@example.org}
+domain: {primary: e2e.example.org}
+dns: {mode: acme-cname, provider: desec, credentials: "secret:desec_token"}
+server: {provider: generic, ptr: {managed: false}}
+storage:
+  pool: rpool
+  layout: single
+  devices: [/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1]
+  encryption: {method: keyfile}
+access:
+  wireguard:
+    address: 10.77.0.1/24
+    peers:
+      - {name: admin, public_key: AxGtOOWDuGo6c8OEQ3Pw9vxF5aXZ8hYlNWDC/VMV2i0=, allowed_ips: [10.77.0.10/32]}
+  internal_networks: [10.91.0.0/24]
+  ssh_authorized_keys: ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG92xvKlgB5j5ZyvT0D9pNs+80Hq3RnckhG4P4OYxlWs test"]
+users:
+  - {username: admin.test, given_name: Admin, surname: Test, admin: true}
+smtp:
+  host: 10.77.0.1
+  port: 1025
+  encryption: none
+  username: havora
+  password: secret:smtp_password
+  senders: {identity: "Anmeldung <sso@e2e.example.org>"}
+mail: {}
+archive: {}
+modules: {optional: [archive]}

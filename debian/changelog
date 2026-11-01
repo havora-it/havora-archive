@@ -1,0 +1,19 @@
+havora-archive (0.1.0) unstable; urgency=medium
+
+  * Erste Fassung (ADR 0028): Mailarchiv auf Basis von mailpiler Community
+    Edition 1.4 im Pod havora-archive (piler, MariaDB 11.8, Manticore 25,
+    Journal-Brücke), rootless als hv-archive.
+  * Journal-Brücke: Milter für Stalwart in der DATA-Stufe, Mail unverändert
+    samt Envelope (auch Bcc) an piler-smtp, Spool bei Ausfall, tempfail nur
+    wenn auch der Spool scheitert.
+  * GoBD: Aufbewahrung bis Ende des Kalenderjahres + archive.retention_years
+    (Standard 10) per Trigger, kein Löschen vor Ablauf (auch nicht als
+    Verwalter im WebUI), Metadaten unveränderbar, piler ohne DROP/TRIGGER,
+    Löschen nach Ablauf aus (archive.purge_expired), Legal Hold.
+  * Anmeldung nur per SSO über Authelia (Remote-User), Rollen aus den
+    AD-Gruppen havora-archive-auditors und havora-archive-admins, lokale
+    Konten gesperrt, Ports auf 127.0.0.1 nur für hv-proxy bzw. hv-mail.
+  * havora-archive setup, verify (Timer wöchentlich), export (Z3: ZIP mit
+    EML, index.csv, SHA256SUMS), legal-hold, info; Dienste in havora status.
+
+ -- Thorsten Spille <thorsten.spille@gmail.com>  Sun, 01 Nov 2026 21:00:00 +0100
