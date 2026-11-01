@@ -1,0 +1,565 @@
+#!/usr/bin/python3
+"""E2E-Prüfungen für havora-archive auf dem Testserver (als root).
+
+Nutzt die AD-Nutzer, TOTP-Secrets und Geräte-Passwörter aus identity-e2e.py
+und mail-e2e.py (/root/identity-e2e.json, /root/mail-e2e.json). Gesendete
+Mails (Betreff, Message-ID, Bytes) merkt es sich in /root/archive-e2e.json.
+
+Aufruf: archive-e2e.py <schritt> [argumente], Schritte siehe main().
+MAIL_ADDR: Adresse des Servers für SMTP (192.0.2.1 aus dem Namespace
+extern, 127.0.0.1 vom Server).
+"""
+import hashlib
+import http.client
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import secrets
+import smtplib
+import socket
+import ssl
+import subprocess
+import sys
+import time
+import urllib.parse
+import zipfile
+from pathlib import Path
+
+STATE = Path("/root/archive-e2e.json")
+ROOT_PEM = "/root/e2e-acme-root.pem"
+ADDR = os.environ.get("MAIL_ADDR", "127.0.0.1")
+ARCHIVE = ("127.0.0.1", 18090)
+
+
+def load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def ident():
+    return load("identity_e2e", "/root/identity-e2e.py")
+
+
+def mail():
+    return load("mail_e2e", "/root/mail-e2e.py")
+
+
+def domain():
+    return ident().domain()
+
+
+def state():
+    return json.loads(STATE.read_text()) if STATE.exists() else {}
+
+
+def save(**values):
+    data = state()
+    data.update(values)
+    STATE.write_text(json.dumps(data))
+
+
+def fail(text):
+    print(f"FEHLER {text}")
+    sys.exit(1)
+
+
+def sql(query):
+    """Als root der Datenbank (wie havora-archive), tab-getrennt."""
+    uid = subprocess.run(["id", "-u", "hv-archive"], capture_output=True, text=True, check=True).stdout.strip()
+    done = subprocess.run(["runuser", "-u", "hv-archive", "--", "env", f"XDG_RUNTIME_DIR=/run/user/{uid}", f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus", "podman",
+                           "exec", "-i", "havora-archive-db", "sh", "-c",
+                           'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" exec mariadb -uroot -N -B piler'],
+                          input=query, capture_output=True, text=True, cwd="/")
+    if done.returncode != 0:
+        fail(f"SQL: {done.stderr.strip()[-300:]}")
+    return [line.split("\t") for line in done.stdout.splitlines() if line]
+
+
+def sql_as_piler(query):
+    uid = subprocess.run(["id", "-u", "hv-archive"], capture_output=True, text=True, check=True).stdout.strip()
+    return subprocess.run(["runuser", "-u", "hv-archive", "--", "env", f"XDG_RUNTIME_DIR=/run/user/{uid}", f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus", "podman",
+                           "exec", "-i", "havora-archive-db", "sh", "-c",
+                           'MYSQL_PWD="$MARIADB_PASSWORD" exec mariadb -upiler -N -B piler'],
+                          input=query, capture_output=True, text=True, cwd="/")
+
+
+def raw_mail(sender, to, subject, cc=None, eight_bit=False):
+    """Mail als Bytes mit CRLF; eight_bit: Latin-1-Bytes und Punkt am Zeilenanfang (unverändert archiviert?)."""
+    d = domain()
+    mid = f"<archiv-e2e-{secrets.token_hex(8)}@{d}>"
+    head = [f"From: {sender}", f"To: {', '.join(to)}"] + ([f"Cc: {', '.join(cc)}"] if cc else []) + [
+        f"Subject: {subject}", f"Message-ID: {mid}", f"Date: {time.strftime('%a, %d %b %Y %H:%M:%S %z')}",
+        "MIME-Version: 1.0"]
+    if eight_bit:
+        head += ["Content-Type: text/plain; charset=iso-8859-1", "Content-Transfer-Encoding: 8bit"]
+        body = b"Gr\xfc\xdfe aus dem Archivtest\r\n.Zeile mit Punkt am Anfang\r\n\xe4\xf6\xfc\r\n"
+    else:
+        head += ["Content-Type: text/plain; charset=utf-8"]
+        body = "Grüße aus dem Archivtest\r\n".encode()
+    return ("\r\n".join(head) + "\r\n\r\n").encode() + body, mid
+
+
+def submit(user, rcpts, raw):
+    ctx = ssl.create_default_context(cafile=ROOT_PEM)
+    with smtplib.SMTP(ADDR, 587, local_hostname="client.e2e", timeout=60) as s:
+        s._host = f"mail.{domain()}"
+        s.starttls(context=ctx)
+        s.login(f"{user}@{domain()}", mail().device(user))
+        refused = s.sendmail(f"{user}@{domain()}", rcpts, raw, mail_options=["BODY=8BITMIME"])
+    if refused:
+        fail(f"abgelehnt: {refused}")
+
+
+def remember(kind, subject, mid, raw, rcpts):
+    mails = state().get("mails", {})
+    mails[kind] = {"subject": subject, "message_id": mid, "sha256": hashlib.sha256(raw).hexdigest(),
+                   "raw": raw.decode("latin-1"), "rcpts": rcpts}
+    save(mails=mails)
+
+
+def step_send():
+    """Vom Server über 587 (Geräte-Passwort von e2e-anna): intern, nach außen, mit Bcc."""
+    d = domain()
+    tok = secrets.token_hex(3)
+    anna, bert, carl = f"e2e-anna@{d}", f"e2e-bert@{d}", f"e2e-carl@{d}"
+    cases = {
+        "intern": ([bert], [bert], True),
+        "aussen": (["extern@e2e-ziel.example.net"], ["extern@e2e-ziel.example.net"], False),
+        "bcc": ([bert], [bert, carl, "bcc-extern@e2e-ziel.example.net"], False),
+    }
+    for kind, (to, rcpts, eight_bit) in cases.items():
+        subject = f"archiv-{kind}-{tok}"
+        raw, mid = raw_mail(f"Anna <{anna}>", to, subject, eight_bit=eight_bit)
+        submit("e2e-anna", rcpts, raw)
+        remember(kind, subject, mid, raw, rcpts)
+        print(f"OK {kind}: {subject} an {', '.join(rcpts)}")
+
+
+def step_send_inbound():
+    """Von außen über 25 (Namespace extern) an e2e-bert, ohne Anmeldung."""
+    d = domain()
+    subject = f"archiv-eingang-{secrets.token_hex(3)}"
+    raw, mid = raw_mail("Lieferant <info@e2e-lieferant.example.net>", [f"e2e-bert@{d}"], subject)
+    ctx = ssl._create_unverified_context()
+    with smtplib.SMTP(ADDR, 25, local_hostname="mx.e2e-lieferant.example.net", timeout=60) as s:
+        s.starttls(context=ctx)
+        s.sendmail("info@e2e-lieferant.example.net", [f"e2e-bert@{d}"], raw)
+    remember("eingang", subject, mid, raw, [f"e2e-bert@{d}"])
+    print(f"OK eingehend über 25: {subject}")
+
+
+def step_send_one(kind, user, rcpt):
+    raw, mid = raw_mail(f"<{user}@{domain()}>", [rcpt], f"archiv-{kind}-{secrets.token_hex(3)}")
+    subject = re.search(rb"Subject: (\S+)", raw).group(1).decode()
+    submit(user, [rcpt], raw)
+    remember(kind, subject, mid, raw, [rcpt])
+    print(f"OK {kind}: {subject}")
+
+
+def archived(subject):
+    rows = sql(f"SELECT id FROM metadata WHERE CAST(subject AS CHAR) = '{subject}';\n")
+    return int(rows[0][0]) if rows else None
+
+
+def step_wait(*kinds):
+    mails = state()["mails"]
+    deadline = time.time() + 300
+    for kind in kinds or mails:
+        subject = mails[kind]["subject"]
+        while archived(subject) is None:
+            if time.time() > deadline:
+                fail(f"{kind} ({subject}) nach 5 min nicht im Archiv")
+            time.sleep(5)
+        print(f"OK im Archiv: {kind} ({subject}), ID {archived(subject)}")
+
+
+def step_envelope():
+    """Envelope-Empfänger (auch Bcc) in der Tabelle rcpt und als X-Piler-Envelope-To in der Mail."""
+    for kind, m in state()["mails"].items():
+        mid = archived(m["subject"])
+        if mid is None:
+            fail(f"{kind} fehlt")
+        rcpts = {r[0] for r in sql(f"SELECT `to` FROM rcpt WHERE id = {mid};\n")}
+        missing = {r.lower() for r in m["rcpts"]} - rcpts
+        if missing:
+            fail(f"{kind}: Envelope-Empfänger fehlen im Archiv: {missing} (da: {rcpts})")
+        print(f"OK {kind}: Empfänger im Archiv {sorted(rcpts)}")
+    bcc = state()["mails"]["bcc"]
+    text = export_one(archived(bcc["subject"]))
+    head = text.split(b"\r\n\r\n", 1)[0].decode("latin-1")
+    for r in bcc["rcpts"]:
+        if f"X-Piler-Envelope-To: {r.lower()}" not in head:
+            fail(f"X-Piler-Envelope-To: {r} fehlt in der archivierten Mail")
+    if "e2e-carl" in head.split("X-Havora-Journal:")[1].split("\r\n", 1)[1]:
+        fail("Bcc-Empfänger steht in den Kopfzeilen der Mail selbst")
+    print("OK Bcc: X-Piler-Envelope-To für alle Empfänger, nicht in den Kopfzeilen der Mail")
+
+
+def export_one(mid):
+    uid = subprocess.run(["id", "-u", "hv-archive"], capture_output=True, text=True, check=True).stdout.strip()
+    work = f"/var/piler/export/.e2e-{mid}"
+    cmd = f"rm -rf {work}; mkdir -p {work} && cd {work} && pilerexport -w 'id={mid}' -i piler1 >/dev/null; cat {work}/*.eml 2>/dev/null; cd /; rm -rf {work}"
+    done = subprocess.run(["runuser", "-u", "hv-archive", "--", "env", f"XDG_RUNTIME_DIR=/run/user/{uid}", f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus", "podman",
+                           "exec", "havora-archive-piler", "su", "-s", "/bin/sh", "piler", "-c", cmd],
+                          capture_output=True, cwd="/")
+    if not done.stdout:
+        # Ersatz: pilerget gibt die Mail entschlüsselt aus
+        piler_id = sql(f"SELECT piler_id FROM metadata WHERE id = {mid};\n")[0][0]
+        done = subprocess.run(["runuser", "-u", "hv-archive", "--", "env", f"XDG_RUNTIME_DIR=/run/user/{uid}", f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus",
+                               "podman", "exec", "havora-archive-piler", "su", "-s", "/bin/sh", "piler", "-c",
+                               f"pilerget {piler_id}"], capture_output=True, cwd="/")
+    if not done.stdout:
+        fail(f"Mail {mid} nicht lesbar: {done.stderr[-300:]!r}")
+    return done.stdout
+
+
+def step_unchanged(kind="intern"):
+    """Archivierte Mail = gesendete Bytes (vor den Kopfzeilen von piler und der Brücke, ohne letztes CRLF)."""
+    m = state()["mails"][kind]
+    raw = m["raw"].encode("latin-1")
+    data = export_one(archived(m["subject"]))
+    lines = data.split(b"\r\n")
+    while lines and lines[0].startswith((b"X-Piler-Envelope-To:", b"X-Havora-Journal")):
+        lines.pop(0)
+    body = b"\r\n".join(lines)
+    if body.rstrip(b"\r\n") != raw.rstrip(b"\r\n"):
+        Path("/root/archive-e2e-diff.eml").write_bytes(data)
+        fail(f"{kind}: archivierte Mail weicht ab (gesendet {len(raw)} Byte, archiviert {len(body)} Byte, "
+             "/root/archive-e2e-diff.eml)")
+    print(f"OK {kind}: Byte für Byte wie gesendet (8 Bit, Punkt am Zeilenanfang), SHA-256 {m['sha256'][:16]}…")
+
+
+# --- WebUI ------------------------------------------------------------------
+
+class Web:
+    """WebUI über Caddy (https://archive.<domain>, Authelia) bzw. direkt 127.0.0.1:18090 mit Remote-User."""
+
+    def __init__(self, user, direct=False):
+        self.direct, self.user = direct, user
+        self.host = f"archive.{domain()}"
+        self.cookies = {}
+        if not direct:
+            self.cookies.update(ident().second_factor(user).cookies)
+
+    def connect(self):
+        if self.direct:
+            return http.client.HTTPConnection(*ARCHIVE, timeout=60)
+        ctx = ssl.create_default_context(cafile=ROOT_PEM)
+        conn = http.client.HTTPConnection("127.0.0.1", 443, timeout=60)
+        conn.sock = ctx.wrap_socket(socket.create_connection(("127.0.0.1", 443), timeout=60),
+                                    server_hostname=self.host)
+        return conn
+
+    def request(self, method, path, body=None):
+        conn = self.connect()
+        h = {"Host": self.host}
+        if self.direct:
+            h["Remote-User"] = self.user
+        if self.cookies:
+            h["Cookie"] = "; ".join(f"{k}={v}" for k, v in self.cookies.items())
+        if body is not None:
+            body = urllib.parse.urlencode(body)
+            h["Content-Type"] = "application/x-www-form-urlencoded"
+        conn.request(method, path, body=body, headers=h)
+        r = conn.getresponse()
+        data = r.read()
+        for name, value in r.getheaders():
+            if name.lower() == "set-cookie":
+                key, _, rest = value.partition("=")
+                self.cookies[key] = rest.split(";", 1)[0]
+        return r.status, dict((k.lower(), v) for k, v in r.getheaders()), data.decode("utf-8", "replace")
+
+    def get(self, path):
+        for _ in range(6):
+            status, headers, text = self.request("GET", path)
+            if status in (301, 302, 303) and headers.get("location"):
+                loc = urllib.parse.urlsplit(headers["location"])
+                if loc.netloc and loc.netloc != self.host:
+                    return status, headers, text
+                path = loc.path + (f"?{loc.query}" if loc.query else "")
+                continue
+            return status, headers, text
+        fail(f"zu viele Weiterleitungen: {path}")
+
+    def login(self):
+        status, headers, text = self.get("/")
+        if status != 200 or "search" not in text.lower():
+            fail(f"{self.user}: Anmeldung am Archiv: HTTP {status} {headers.get('location', '')} {text[:200]}")
+        return text
+
+    def search(self):
+        status, _, text = self.request("POST", "/search-helper.php", {
+            "searchtype": "expert", "search": "", "sort": "date", "order": "0", "page": "0", "ref": ""})
+        if status != 200:
+            fail(f"{self.user}: Suche HTTP {status}")
+        return text
+
+
+def subjects_of(kinds):
+    mails = state()["mails"]
+    return {k: mails[k]["subject"] for k in kinds.split(",") if k}
+
+
+def step_web(user, visible, hidden="", mode="caddy"):
+    """Nutzer sieht genau seine Mails (visible), andere nicht (hidden)."""
+    w = Web(user, direct=(mode == "direct"))
+    w.login()
+    text = w.search()
+    for kind, subject in subjects_of(visible).items():
+        if subject not in text:
+            fail(f"{user} sieht {kind} ({subject}) nicht")
+    for kind, subject in subjects_of(hidden).items():
+        if subject in text:
+            fail(f"{user} sieht {kind} ({subject}), soll nicht")
+    print(f"OK {user} ({'über Caddy und Authelia' if mode == 'caddy' else 'Remote-User direkt'}): "
+          f"sieht {visible or '-'}, nicht {hidden or '-'}")
+    return w
+
+
+def step_headers(user, kind, expect, mode="caddy"):
+    """Kopfzeilen einer Mail: Prüfer mit Envelope (Bcc), Nutzer ohne, fremde Mail verweigert."""
+    w = Web(user, direct=(mode == "direct"))
+    w.login()
+    mid = archived(state()["mails"][kind]["subject"])
+    # Download der Mail (EML): so, wie der Nutzer sie bekommt
+    _, _, text = w.get(f"/index.php?route=message/download&id={mid}")
+    if expect == "denied":
+        if "no permission" not in text or state()["mails"][kind]["subject"] in text:
+            fail(f"{user}: Kopfzeilen von {kind} nicht verweigert: {text[:200]}")
+        print(f"OK {user}: fremde Mail {kind} verweigert")
+    elif expect == "envelope":
+        if "X-Piler-Envelope-To" not in text or "e2e-carl" not in text:
+            fail(f"{user}: Envelope (Bcc) fehlt in den Kopfzeilen von {kind}")
+        print(f"OK {user}: Mail {kind} (EML) mit Envelope-Empfängern (Bcc e2e-carl)")
+    elif expect == "no-envelope":
+        if state()["mails"][kind]["subject"] not in text:
+            fail(f"{user}: Mail {kind} nicht erhalten: {text[:200]}")
+        if "X-Piler-Envelope-To" in text or "e2e-carl" in text or "X-Havora-Journal" in text:
+            fail(f"{user}: sieht Envelope bzw. Bcc in {kind}")
+        print(f"OK {user}: Mail {kind} (EML) ohne Envelope, Bcc und Journal-Kopfzeilen")
+
+
+def step_local_login_denied():
+    s = http.client.HTTPConnection(*ARCHIVE, timeout=30)
+    for path in ("/login.php", "/index.php?route=login/login"):
+        s.request("POST", path, body="username=admin&password=pilerrocks",
+                  headers={"Host": f"archive.{domain()}", "Content-Type": "application/x-www-form-urlencoded"})
+        r = s.getresponse()
+        r.read()
+        if r.status != 403:
+            fail(f"{path}: HTTP {r.status}, erwartet 403")
+    rows = sql("SELECT username FROM user WHERE password <> '!havora-sso-only';\n")
+    if rows:
+        fail(f"lokale Konten mit Passwort: {rows}")
+    print("OK lokale Anmeldung (admin/pilerrocks) 403, lokale Konten gesperrt")
+
+
+def step_ports():
+    """127.0.0.1:18090 (WebUI) und :7358 (Milter) nur für hv-proxy bzw. hv-mail (und root)."""
+    probe = "import socket,sys; socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=5)"
+    for port, allowed in ((18090, "hv-proxy"), (7358, "hv-mail")):
+        for user, ok in (("nobody", False), (allowed, True), ("hv-archive", False)):
+            done = subprocess.run(["runuser", "-u", user, "--", "python3", "-c", probe, str(port)],
+                                  capture_output=True, text=True, cwd="/")
+            if (done.returncode == 0) != ok:
+                fail(f"{user} → 127.0.0.1:{port}: {'verbunden' if done.returncode == 0 else 'abgewiesen'}")
+        print(f"OK 127.0.0.1:{port}: {allowed} ja, nobody und hv-archive abgewiesen")
+
+
+def step_forged_remote_user():
+    """Ein Client kann Remote-User an Caddy vorbei nicht setzen: ohne Anmeldung zu Authelia."""
+    ctx = ssl.create_default_context(cafile=ROOT_PEM)
+    host = f"archive.{domain()}"
+    conn = http.client.HTTPSConnection("127.0.0.1", 443, timeout=30, context=ctx)
+    conn.sock = ctx.wrap_socket(socket.create_connection(("127.0.0.1", 443)), server_hostname=host)
+    conn.request("GET", "/", headers={"Host": host, "Remote-User": "e2e-anna"})
+    r = conn.getresponse()
+    r.read()
+    # Authelia antwortet je nach Accept mit 302 oder 401, beide mit Ziel sso
+    if r.status not in (302, 401) or not r.getheader("Location", "").startswith(f"https://sso.{domain()}/"):
+        fail(f"mit gefälschtem Remote-User: HTTP {r.status} {r.getheader('Location')}")
+    print(f"OK gefälschter Remote-User ohne Anmeldung: HTTP {r.status} zu Authelia")
+
+
+def step_delete_denied():
+    """Löschen vor Ablauf: weder als piler (WebUI, pilerpurge) noch per Frist-Verkürzung."""
+    mid = archived(state()["mails"]["intern"]["subject"])
+    before = int(sql("SELECT COUNT(*) FROM metadata;\n")[0][0])
+    year = time.localtime().tm_year
+    for query, what in ((f"DELETE FROM metadata WHERE id = {mid};", "DELETE metadata"),
+                        (f"UPDATE metadata SET deleted = 1 WHERE id = {mid};", "deleted=1"),
+                        (f"DELETE FROM rcpt WHERE id = {mid};", "DELETE rcpt"),
+                        (f"UPDATE metadata SET digest = 'x' WHERE id = {mid};", "Prüfsumme ändern"),
+                        ("DROP TRIGGER havora_retention_delete;", "Trigger entfernen"),
+                        ("DROP TABLE metadata;", "Tabelle löschen")):
+        done = sql_as_piler(query + "\n")
+        if done.returncode == 0:
+            fail(f"als piler möglich: {what}")
+        print(f"OK als piler verweigert: {what} ({done.stderr.strip().splitlines()[-1][:90]})")
+    done = sql_as_piler(f"UPDATE metadata SET retained = UNIX_TIMESTAMP() - 10 WHERE id = {mid};\n")
+    (retained,) = sql(f"SELECT YEAR(FROM_UNIXTIME(retained)), MONTH(FROM_UNIXTIME(retained)), "
+                      f"DAY(FROM_UNIXTIME(retained)) FROM metadata WHERE id = {mid};\n")
+    years = json.loads(Path("/etc/havora/archive.json").read_text())["retention_years"]
+    if retained != [str(year + years + 1), "1", "1"]:
+        fail(f"Frist nach Verkürzungsversuch {retained}, erwartet {year + years + 1}-01-01")
+    print(f"OK Frist verkürzen wirkt nicht: aufbewahrt bis {year + years}-12-31")
+    uid = subprocess.run(["id", "-u", "hv-archive"], capture_output=True, text=True, check=True).stdout.strip()
+    sql("UPDATE `option` SET `value` = '1' WHERE `key` = 'enable_purge';\n")
+    done = subprocess.run(["runuser", "-u", "hv-archive", "--", "env", f"XDG_RUNTIME_DIR=/run/user/{uid}", f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus", "podman",
+                           "exec", "havora-archive-piler", "su", "-s", "/bin/sh", "piler", "-c",
+                           "/usr/libexec/piler/pilerpurge.py"], capture_output=True, text=True, cwd="/")
+    after = int(sql("SELECT COUNT(*) FROM metadata WHERE deleted = 0;\n")[0][0])
+    subprocess.run(["havora-archive", "setup", "--timeout", "60"], capture_output=True)
+    if after != before:
+        fail(f"pilerpurge hat gelöscht: {before} → {after} ({done.stdout[-200:]} {done.stderr[-200:]})")
+    print(f"OK pilerpurge (Löschen nach Ablauf an) löscht nichts vor Ablauf ({after} Mails), setup stellt aus")
+    status = subprocess.run(["/usr/share/havora/modules/archive/bin/status"], capture_output=True, text=True).stdout
+    if not re.search(r'^0 "Archiv Aufbewahrung"', status, re.M):
+        fail(f"Archiv Aufbewahrung nicht OK: {status}")
+
+
+def step_webui_delete_denied(user="e2e-anna"):
+    """Prüfer (auch Verwalter) können im WebUI nichts löschen (ENABLE_DELETE=0)."""
+    w = Web(user, direct=True)
+    w.login()
+    mid = archived(state()["mails"]["intern"]["subject"])
+    status, _, text = w.request("POST", "/bulkremove.php", {"idlist": str(mid), "reason": "e2e"})
+    if sql(f"SELECT deleted FROM metadata WHERE id = {mid};\n")[0][0] != "0":
+        fail("über das WebUI gelöscht")
+    print(f"OK WebUI: Löschen von {mid} als {user} wirkungslos (HTTP {status})")
+
+
+def step_tamper():
+    """Eine Datei im Store verändern: verify erkennt es (Exit 2, Status CRIT), Original zurück: OK."""
+    store = Path("/srv/hv/archive/store")
+    mid = archived(state()["mails"]["aussen"]["subject"])
+    piler_id = sql(f"SELECT piler_id FROM metadata WHERE id = {mid};\n")[0][0]
+    files = [p for p in store.rglob(f"{piler_id}.m")]
+    if not files:
+        fail(f"Datei zu {piler_id} nicht im Store")
+    path = files[0]
+    original = path.read_bytes()
+    try:
+        data = bytearray(original)
+        data[len(data) // 2] ^= 0x01
+        path.write_bytes(bytes(data))
+        done = subprocess.run(["havora-archive", "verify"], capture_output=True, text=True)
+        status = subprocess.run(["/usr/share/havora/modules/archive/bin/status"], capture_output=True,
+                                text=True).stdout
+        if done.returncode != 2 or str(mid) not in done.stdout:
+            fail(f"verify erkennt die Änderung nicht: {done.returncode} {done.stdout} {done.stderr}")
+        if not re.search(rf'^2 "Archiv Integrität" .*ID {mid}', status, re.M):
+            fail(f"Status nicht CRIT: {status}")
+        print(f"OK eine Bit geändert in {path.name}: verify meldet Mail {mid} (Exit 2), Archiv Integrität CRIT")
+    finally:
+        path.write_bytes(original)
+    done = subprocess.run(["havora-archive", "verify"], capture_output=True, text=True)
+    if done.returncode != 0:
+        fail(f"verify nach dem Zurücksetzen: {done.stdout} {done.stderr}")
+    print(f"OK nach dem Zurücksetzen: {done.stdout.strip()}")
+
+
+def step_export():
+    today = time.strftime("%Y-%m-%d")
+    out = Path("/root/archive-e2e-export.zip")
+    out.unlink(missing_ok=True)
+    done = subprocess.run(["havora-archive", "export", "--from", today, "--to", today, "--out", str(out)],
+                          capture_output=True, text=True)
+    if done.returncode != 0:
+        fail(f"export: {done.stdout} {done.stderr}")
+    total = int(sql("SELECT COUNT(*) FROM metadata WHERE deleted = 0 AND "
+                    "DATE(FROM_UNIXTIME(arrived)) = CURDATE();\n")[0][0])
+    with zipfile.ZipFile(out) as z:
+        names = z.namelist()
+        emls = [n for n in names if n.startswith("mails/")]
+        if len(emls) != total or not {"index.csv", "SHA256SUMS", "LIESMICH.txt"} <= set(names):
+            fail(f"Export: {len(emls)} Mails (erwartet {total}), Dateien {names[:5]}")
+        sums = z.read("SHA256SUMS").decode().splitlines()
+        for line in sums:
+            digest, name = line.split("  ", 1)
+            if hashlib.sha256(z.read(name)).hexdigest() != digest:
+                fail(f"SHA256SUMS stimmt nicht für {name}")
+        index = z.read("index.csv").decode("utf-8-sig")
+        for kind, m in state()["mails"].items():
+            if m["subject"] not in index:
+                fail(f"{kind} fehlt in index.csv")
+        bcc_line = next(line for line in index.splitlines() if state()["mails"]["bcc"]["subject"] in line)
+        if f"e2e-carl@{domain()}" not in bcc_line:
+            fail(f"Bcc-Empfänger fehlt in index.csv: {bcc_line}")
+    # Nur Mails einer Adresse
+    done = subprocess.run(["havora-archive", "export", "--from", today, "--to", today, "--address",
+                           f"e2e-carl@{domain()}", "--out", "/root/archive-e2e-carl.zip"], capture_output=True, text=True)
+    with zipfile.ZipFile("/root/archive-e2e-carl.zip") as z:
+        index = z.read("index.csv").decode("utf-8-sig")
+        if state()["mails"]["bcc"]["subject"] not in index or state()["mails"]["aussen"]["subject"] in index:
+            fail("Export nach Adresse e2e-carl: falsche Auswahl")
+    print(f"OK Export (Z3): {len(emls)} Mails als EML, index.csv, SHA256SUMS stimmt; nach Adresse (Bcc-Empfänger) "
+          f"nur dessen Mails; {done.stdout.strip()}")
+
+
+def step_spool():
+    """piler aus: Mail geht in den Spool (Stalwart nimmt an), Status WARN, danach nachgeliefert."""
+    ctl = ["systemctl", "--user", "-M", "hv-archive@"]
+    subprocess.run([*ctl, "stop", "havora-archive-piler.service"], check=True)
+    try:
+        step_send_one("spool", "e2e-anna", f"e2e-bert@{domain()}")
+        time.sleep(3)
+        journal = json.loads(Path("/srv/hv/archive/state/journal.json").read_text())
+        if journal.get("spool") != 1:
+            fail(f"Spool: {journal}")
+        status = subprocess.run(["/usr/share/havora/modules/archive/bin/status"], capture_output=True,
+                                text=True).stdout
+        if not re.search(r'^1 "Archiv Journal" .*1 Mails im Spool', status, re.M):
+            fail(f"Status Journal nicht WARN: {status}")
+        print("OK piler gestoppt: Stalwart nimmt an, Mail im Spool, Archiv Journal WARN")
+    finally:
+        subprocess.run([*ctl, "start", "havora-archive-piler.service"], check=True, timeout=900)
+    step_wait("spool")
+    journal = json.loads(Path("/srv/hv/archive/state/journal.json").read_text())
+    if journal.get("spool"):
+        fail(f"Spool nicht leer: {journal}")
+    print("OK nach dem Start von piler nachgeliefert, Spool leer")
+
+
+def step_journal_down():
+    """Journal-Brücke aus: Stalwart weist vorläufig ab (451), nichts geht am Archiv vorbei."""
+    ctl = ["systemctl", "--user", "-M", "hv-archive@"]
+    subprocess.run([*ctl, "stop", "havora-archive-journal.service"], check=True)
+    try:
+        raw, _ = raw_mail(f"<e2e-anna@{domain()}>", [f"e2e-bert@{domain()}"], "archiv-ohne-bruecke")
+        try:
+            submit("e2e-anna", [f"e2e-bert@{domain()}"], raw)
+        except smtplib.SMTPDataError as e:
+            if e.smtp_code // 100 != 4:
+                fail(f"erwartet 4xx, bekommen {e.smtp_code} {e.smtp_error!r}")
+            print(f"OK Brücke aus: Stalwart weist vorläufig ab ({e.smtp_code} {e.smtp_error.decode(errors='replace')[:60]})")
+        else:
+            fail("Stalwart hat ohne Journal-Brücke angenommen")
+    finally:
+        subprocess.run([*ctl, "start", "havora-archive-journal.service"], check=True, timeout=600)
+
+
+def step_count():
+    print(f"OK {sql('SELECT COUNT(*) FROM metadata;')[0][0]} Mails im Archiv")
+
+
+def main():
+    args = sys.argv[2:]
+    steps = {"send": step_send, "send-inbound": step_send_inbound,
+             "send-one": lambda: step_send_one(*args), "wait": lambda: step_wait(*args),
+             "envelope": step_envelope, "unchanged": lambda: step_unchanged(*args),
+             "web": lambda: step_web(*args), "headers": lambda: step_headers(*args),
+             "local-login": step_local_login_denied, "ports": step_ports,
+             "forged-remote-user": step_forged_remote_user, "delete-denied": step_delete_denied,
+             "webui-delete": lambda: step_webui_delete_denied(*args), "tamper": step_tamper,
+             "export": step_export, "spool": step_spool, "journal-down": step_journal_down, "count": step_count}
+    steps[sys.argv[1]]()
+
+
+if __name__ == "__main__":
+    main()
