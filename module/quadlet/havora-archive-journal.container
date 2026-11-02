@@ -1,12 +1,15 @@
 # Journal-Brücke (container/journal.py): Milter für Stalwart (havora-mail).
 # Jede Mail, die Stalwart in der DATA-Stufe annimmt, geht mit Envelope
 # (auch Bcc) an piler-smtp im selben Pod; fällt piler aus, in den Spool
-# (%h/state/spool) und später nach. Auf dem Host 127.0.0.1:7358 (Pod),
-# Verbindungen dorthin lässt die Host-Firewall nur von hv-mail (Stalwart)
-# und root zu. Gleiches Image wie mailpiler (Python 3 ist dabei).
+# (%h/state/spool) und später nach. Socket-Aktivierung (ADR 0028, A2):
+# 127.0.0.1:7358 hält havora-archive-journal.socket, Podman reicht es als
+# LISTEN_FDS durch; Neustarts sind für Stalwart unsichtbar. Verbindungen
+# lässt die Host-Firewall nur von hv-mail (Stalwart) und root zu. Gleiches
+# Image wie mailpiler (Python 3 ist dabei).
 [Unit]
 Description=Havora: Mailarchiv, Journal-Brücke (Milter für Stalwart)
-After=network-online.target
+After=network-online.target havora-archive-journal.socket
+Requires=havora-archive-journal.socket
 ConditionPathIsMountPoint=%h/store
 
 [Container]
@@ -24,6 +27,7 @@ NoNewPrivileges=true
 DropCapability=all
 LogDriver=journald
 LogOpt=tag=havora-archive-journal
+# Lebenszeichen der Hauptschleife (state/journal.alive, höchstens 60 s alt)
 HealthCmd=/usr/bin/python3 -I /havora/bin/journal.py --check
 HealthInterval=30s
 HealthTimeout=10s

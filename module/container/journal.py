@@ -22,7 +22,18 @@ Stalwart (1.0) schickt im Body-Schritt die ganze Mail samt Kopfzeilen
 den Kopfzeilen des Milters und dem Body zusammen und vermerkt das
 (raw=reconstructed).
 
-Umgebung: HAVORA_JOURNAL_LISTEN (127.0.0.1:7358), HAVORA_JOURNAL_PILER
+Socket-Aktivierung (ADR 0028, A2): Das Socket 127.0.0.1:7358 hält systemd
+(havora-archive-journal.socket beim Dienstnutzer hv-archive) im Netz des
+Hosts; Podman reicht es als LISTEN_FDS in den Container. Startet die Brücke
+neu (auto-update, apply), warten neue Verbindungen im Backlog, statt dass
+Stalwart abweist. HAVORA_JOURNAL_LISTEN=systemd verlangt das Socket; fehlt
+es, endet die Brücke mit Fehler (sie wäre sonst nur im Pod erreichbar).
+
+Gesundheit: Die Hauptschleife schreibt alle 10 s state/journal.alive;
+--check prüft, dass die Datei jünger als 60 s ist (der Port lauscht im Netz
+des Hosts und wäre auch bei hängender Brücke erreichbar).
+
+Umgebung: HAVORA_JOURNAL_LISTEN (systemd bzw. 127.0.0.1:7358), HAVORA_JOURNAL_PILER
 (127.0.0.1:25), HAVORA_JOURNAL_TOKEN (Pflicht), HAVORA_JOURNAL_STATE
 (Verzeichnis für journal.json und spool/), HAVORA_JOURNAL_RETRY (Sekunden).
 Aufruf: journal.py [--check]
@@ -48,6 +59,8 @@ RETRY = int(os.environ.get("HAVORA_JOURNAL_RETRY", "60"))
 # Envelope-Empfänger
 RCPT_BATCH = 100
 SPOOL = STATE / "spool"
+ALIVE = STATE / "journal.alive"
+ALIVE_EVERY, ALIVE_MAX = 10, 60
 
 # Milter-Befehle (sendmail libmilter, Protokoll 6)
 SMFIC_ABORT, SMFIC_BODY, SMFIC_CONNECT, SMFIC_MACRO = b"A", b"B", b"C", b"D"
@@ -324,12 +337,59 @@ class Milter(socketserver.StreamRequestHandler):
 class Server(socketserver.ThreadingTCPServer):
     daemon_threads = True
     allow_reuse_address = True
+    alive = 0.0
+
+    def service_actions(self):
+        # Je Durchlauf von serve_forever: Lebenszeichen für --check
+        now = time.time()
+        if now - self.alive >= ALIVE_EVERY:
+            self.alive = now
+            try:
+                ALIVE.touch()
+            except OSError as e:
+                log(f"Lebenszeichen: {e}")
 
 
-def check():
+def activated_socket(environ=os.environ, pid=None, fd=3):
+    """Erstes Socket aus der systemd-Socket-Aktivierung (LISTEN_FDS) bzw. None.
+
+    LISTEN_PID fehlt oder nennt diesen Prozess (im Container PID 1).
+    """
+    try:
+        fds = int(environ.get("LISTEN_FDS", "0"))
+    except ValueError:
+        return None
+    listen_pid = environ.get("LISTEN_PID")
+    if fds < 1 or (listen_pid and listen_pid != str(pid or os.getpid())):
+        return None
+    return socket.socket(fileno=fd)
+
+
+def serve(handler=None):
+    """Server am aktivierten Socket bzw. an HAVORA_JOURNAL_LISTEN."""
+    handler = handler or Milter
+    sock = activated_socket()
+    if sock is not None:
+        server = Server(sock.getsockname()[:2], handler, bind_and_activate=False)
+        server.socket.close()
+        server.socket = sock
+        return server, "Socket von systemd (LISTEN_FDS) auf {}:{}".format(*sock.getsockname()[:2])
+    if LISTEN == "systemd":
+        raise RuntimeError("HAVORA_JOURNAL_LISTEN=systemd, aber kein Socket (LISTEN_FDS): "
+                           "havora-archive-journal.socket beim Dienstnutzer aktiv?")
     host, port = LISTEN.rsplit(":", 1)
-    with socket.create_connection((host, int(port)), timeout=5):
-        pass
+    return Server((host, int(port)), handler), LISTEN
+
+
+def check(now=None):
+    try:
+        age = (now or time.time()) - ALIVE.stat().st_mtime
+    except OSError:
+        print("kein Lebenszeichen (journal.alive)")
+        return 1
+    if age > ALIVE_MAX:
+        print(f"Lebenszeichen vor {int(age)} s")
+        return 1
     return 0
 
 
@@ -353,10 +413,14 @@ def main():
                 log(f"Spool: {e}")
             time.sleep(RETRY)
 
+    try:
+        server, where = serve()
+    except (RuntimeError, OSError) as e:
+        log(str(e))
+        return 2
     threading.Thread(target=retry_loop, daemon=True).start()
-    host, port = LISTEN.rsplit(":", 1)
-    with Server((host, int(port)), Milter) as server:
-        log(f"Journal-Brücke auf {LISTEN}, Archiv {PILER}")
+    with server:
+        log(f"Journal-Brücke: {where}, Archiv {PILER}")
         server.serve_forever()
 
 

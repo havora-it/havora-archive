@@ -1,0 +1,18 @@
+# Von havora verwaltet (Modul archive) – nicht von Hand ändern.
+# Socket der Journal-Brücke (ADR 0028, Entscheidung A2): systemd beim
+# Dienstnutzer hv-archive hält 127.0.0.1:7358 im Netz des Hosts und reicht es
+# an havora-archive-journal.service weiter (Podman: LISTEN_FDS in den
+# Container). Startet die Brücke neu (auto-update, apply), warten neue
+# Verbindungen von Stalwart im Backlog (Stalwart wartet bis 30 s), statt
+# vorläufig abgewiesen zu werden. Nur hv-mail und root dürfen sich verbinden
+# (Host-Firewall, 50-archive.nft).
+[Unit]
+Description=Havora: Mailarchiv, Socket der Journal-Brücke (Milter für Stalwart)
+
+[Socket]
+ListenStream=127.0.0.1:7358
+Backlog=256
+NoDelay=true
+
+[Install]
+WantedBy=sockets.target

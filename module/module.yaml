@@ -7,7 +7,8 @@
 # - havora-archive-db: MariaDB (mailpiler kann kein PostgreSQL)
 # - havora-archive-index: Manticore (Volltextsuche)
 # - havora-archive-journal: Milter für Stalwart (127.0.0.1:7358): jede
-#   angenommene Mail mit Envelope (auch Bcc) ins Archiv, sonst Spool
+#   angenommene Mail mit Envelope (auch Bcc) ins Archiv, sonst Spool;
+#   Socket-Aktivierung (havora-archive-journal.socket), Neustarts ohne 451
 # Anmeldung nur per SSO (Authelia, 2FA), Rollen aus AD-Gruppen.
 name: archive
 package: havora-archive
@@ -143,6 +144,11 @@ quadlets:
   - file: havora-archive-index.container
   - file: havora-archive-piler.container
   - file: havora-archive-journal.container
+# 127.0.0.1:7358 hält systemd beim Dienstnutzer; die Brücke übernimmt es
+# (LISTEN_FDS). Fehlt sie trotzdem, weist Stalwart vorläufig ab (451, kein
+# Fallback-Postfach; ADR 0028, Entscheidung A2)
+sockets:
+  - file: havora-archive-journal.socket
 enable:
   # CA des DC, AD-Gruppen, Schutz der Datenbank (Trigger, Rechte, lokale
   # Konten); beim ersten apply laufen die Container noch nicht: dann

@@ -1,3 +1,20 @@
+havora-archive (0.2.0) unstable; urgency=medium
+
+  * Journal-Brücke per Socket-Aktivierung (ADR 0028, Entscheidung A2):
+    havora-archive-journal.socket (127.0.0.1:7358) beim Dienstnutzer
+    hv-archive (Modulvertrag sockets, havora-core 0.27.0), die Brücke
+    übernimmt es über LISTEN_FDS; kein PublishPort 7358 mehr am Pod.
+    Neustarts (auto-update, apply) sind für Stalwart unsichtbar. Ohne
+    Brücke bleibt 451, kein Fallback-Postfach.
+  * Healthcheck der Brücke über ein Lebenszeichen der Hauptschleife
+    (state/journal.alive), nicht mehr über den Port.
+  * Statusdienst „Archiv Journal“: CRIT, wenn das Socket nicht aktiv ist
+    oder die Brücke nicht auf den Milter-Handshake antwortet; WARN bei
+    Milter-Fehlern im Log von Stalwart der letzten 15 min (journalctl
+    --grep, nur passende Zeilen).
+
+ -- Thorsten Spille <thorsten.spille@gmail.com>  Mon, 02 Nov 2026 20:00:00 +0100
+
 havora-archive (0.1.0) unstable; urgency=medium
 
   * Erste Fassung (ADR 0028): Mailarchiv auf Basis von mailpiler Community

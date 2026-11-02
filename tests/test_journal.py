@@ -7,6 +7,7 @@ wenn auch der Spool scheitert, Stapel bei vielen Empfängern.
 """
 import importlib.util
 import json
+import os
 
 import socket
 import socketserver
@@ -158,8 +159,11 @@ def test_tempfail_only_if_spool_fails(bridge):
 
 def test_check_and_missing_token(bridge, monkeypatch):
     journal, addr = bridge
-    monkeypatch.setattr(journal, "LISTEN", f"{addr[0]}:{addr[1]}")
+    # Lebenszeichen der Hauptschleife statt Port (der lauscht im Netz des Hosts)
+    assert journal.check() == 1
+    journal.Server.service_actions(journal.Server.__new__(journal.Server))
     assert journal.check() == 0
+    assert journal.check(now=journal.ALIVE.stat().st_mtime + 61) == 1
     monkeypatch.delenv("HAVORA_JOURNAL_TOKEN", raising=False)
     monkeypatch.setattr(sys, "argv", ["journal.py"])
     assert journal.main() == 2
@@ -171,3 +175,39 @@ def test_garbage_does_not_kill_server(bridge):
         s.sendall(b"\xff\xff\xff\xffGET / HTTP/1.0\r\n\r\n")
         time.sleep(0.2)
     assert milter_client.send_mail(addr, "a@muster.de", ["b@muster.de"], RAW) == b"c"
+
+
+def test_socket_activation(bridge, monkeypatch):
+    """LISTEN_FDS: Die Brücke übernimmt das Socket von systemd und bindet nichts selbst."""
+    journal, _ = bridge
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    fd = os.dup(listener.fileno())
+    port = listener.getsockname()[1]
+    listener.close()
+    env = {"LISTEN_FDS": "1", "LISTEN_PID": "1"}
+    assert journal.activated_socket(env, pid=2, fd=fd) is None
+    assert journal.activated_socket({"LISTEN_FDS": "0"}, fd=fd) is None
+    sock = journal.activated_socket(env, pid=1, fd=fd)
+    assert sock.getsockname()[1] == port
+    monkeypatch.setattr(journal, "activated_socket", lambda: sock)
+    server, where = journal.serve()
+    assert server.socket is sock and where == f"Socket von systemd (LISTEN_FDS) auf 127.0.0.1:{port}"
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        assert milter_client.send_mail(("127.0.0.1", port), "a@muster.de", ["b@muster.de"], RAW) == b"c"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_systemd_required_without_socket(bridge, monkeypatch):
+    journal, _ = bridge
+    monkeypatch.setattr(journal, "LISTEN", "systemd")
+    monkeypatch.setattr(journal, "activated_socket", lambda: None)
+    with pytest.raises(RuntimeError, match="kein Socket"):
+        journal.serve()
+    monkeypatch.setenv("HAVORA_JOURNAL_TOKEN", "x")
+    monkeypatch.setattr(sys, "argv", ["journal.py"])
+    assert journal.main() == 2

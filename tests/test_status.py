@@ -17,7 +17,7 @@ INFO = {"total": 42, "last_arrived": NOW - 600, "oldest_arrived": NOW - 86400, "
         "purge_enabled": False, "legal_holds": 1, "local_accounts_open": 0, "retention_too_short": 0}
 
 
-def run(tmp_path, units=None, info=None, journal=None, verify=None, conf=None, port="1"):
+def run(tmp_path, units=None, info=None, journal=None, verify=None, conf=None, port="1", milter="0"):
     home, state = tmp_path / "home", tmp_path / "state"
     (home / "state").mkdir(parents=True, exist_ok=True)
     state.mkdir(exist_ok=True)
@@ -31,7 +31,7 @@ def run(tmp_path, units=None, info=None, journal=None, verify=None, conf=None, p
     env = dict(os.environ, HAVORA_HOME=str(home), HAVORA_ARCHIVE_STATE=str(state),
                HAVORA_ARCHIVE_CONF=str(tmp_path / "archive.json"), HAVORA_ARCHIVE_NOW=str(NOW),
                HAVORA_ARCHIVE_UNITS=json.dumps(units or UNITS_OK), HAVORA_ARCHIVE_INFO=json.dumps(info or INFO),
-               HAVORA_ARCHIVE_PORT_OK=port)
+               HAVORA_ARCHIVE_PORT_OK=port, HAVORA_ARCHIVE_MILTER_ERRORS=milter)
     out = subprocess.run([str(STATUS)], env=env, capture_output=True, text=True, check=True).stdout
     services = {}
     for line in out.splitlines():
@@ -95,3 +95,18 @@ def test_setup_pending_only_after_30_min(tmp_path):
     (state / "setup.json").write_text(json.dumps({"pending": "DC startet", "pending_since": NOW - 3600, "time": NOW}))
     s = run(tmp_path, verify=GOOD_VERIFY)
     assert s["Archiv Aufbewahrung"][0] == 1 and "Einrichtung ausstehend: DC startet" in s["Archiv Aufbewahrung"][1]
+
+
+def test_journal_socket_and_milter_errors(tmp_path):
+    """Socket inaktiv bzw. keine Antwort: CRIT; Milter-Fehler bei Stalwart: WARN (ADR 0028, A2)."""
+    units = dict(UNITS_OK, **{"havora-archive-journal.socket": "failed"})
+    services = run(tmp_path, units=units)
+    assert services["Archiv Journal"][0] == 2 and "havora-archive-journal.socket: failed" in services["Archiv Journal"][1]
+    # Das Socket zählt nicht als Container des Archivs
+    assert services["Archiv"][0] == 0
+    state, text = run(tmp_path, port="0")["Archiv Journal"]
+    assert state == 2 and "antwortet nicht" in text and "451" in text
+    state, text = run(tmp_path, milter="3")["Archiv Journal"]
+    assert state == 1 and "3 Milter-Fehler" in text and "milter_errors=3;1" in text
+    state, text = run(tmp_path)["Archiv Journal"]
+    assert state == 0 and "milter_errors=0;1" in text

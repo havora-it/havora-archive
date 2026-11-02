@@ -109,7 +109,7 @@ def test_module_contract():
 def test_module_yaml_fields():
     allowed = {"name", "package", "tier", "user", "subids", "datasets", "requires", "publish", "hostnames",
                "ldap_accounts", "secrets", "healthchecks", "notices", "files", "quadlets", "enable",
-               "status_checks"}
+               "status_checks", "sockets"}
     assert set(META) <= allowed
     for notice in META["notices"]:
         assert set(notice) <= {"when", "path", "message", "level"} and re.fullmatch(r"[a-z0-9_/-]+", notice["path"])
@@ -160,7 +160,8 @@ def test_quadlet_rules():
         assert "PublishPort" not in text, "Ports nur am Pod"
     pod = render("havora-archive.pod", quadlet=True)
     ports = re.findall(r"^PublishPort=(.*)$", pod, re.MULTILINE)
-    assert ports == ["127.0.0.1:18090:80/tcp", "127.0.0.1:7358:7358/tcp"]
+    # Milter 7358 nicht am Pod: das Socket hält systemd (Socket-Aktivierung)
+    assert ports == ["127.0.0.1:18090:80/tcp"]
     assert "AddHost=dc.ad.muster.de:169.254.1.3" in pod
     assert ini(render("havora-archive-journal.container", quadlet=True))["Container"]["ReadOnly"] == "true"
 
@@ -262,3 +263,19 @@ def test_manticore_only_loopback():
     listens = re.findall(r"^\s*listen\s*=\s*(\S+)", conf, re.MULTILINE)
     assert listens and all(l.startswith("127.0.0.1:") for l in listens)
     assert {"piler1", "tag1", "note1", "audit1"} <= set(re.findall(r"^index (\w+)", conf, re.MULTILINE))
+
+
+def test_journal_socket_activation():
+    """ADR 0028, A2: systemd hält 127.0.0.1:7358, die Brücke übernimmt es (LISTEN_FDS)."""
+    assert META["sockets"] == [{"file": "havora-archive-journal.socket"}]
+    text = (MODULE / "systemd" / "havora-archive-journal.socket").read_text()
+    socket = ini(text)
+    assert socket["Socket"]["ListenStream"] == "127.0.0.1:7358"
+    assert socket["Socket"].get("Accept", "no") == "no"
+    assert socket["Install"]["WantedBy"] == "sockets.target"
+    unit = ini(render("havora-archive-journal.container", quadlet=True))["Unit"]
+    assert "havora-archive-journal.socket" in unit["Requires"] and "havora-archive-journal.socket" in unit["After"]
+    assert "HAVORA_JOURNAL_LISTEN=systemd" in (MODULE / "templates" / "journal.env.j2").read_text()
+    # Firewall nach UID bleibt: nur hv-mail und root an 7358
+    nft = (MODULE / "templates" / "archive.nft.j2").read_text()
+    assert 'tcp dport 7358 ct state new meta skuid != { "hv-mail", "root" }' in nft

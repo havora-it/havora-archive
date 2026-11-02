@@ -6,8 +6,11 @@ Eine Zeile je Dienst im Format des Checkmk-Local-Checks ohne Präfix:
 
 - Archiv: Container aktiv, Anzahl Mails, letzte archivierte Mail
   (WARN nach archive.monitoring.max_quiet_hours ohne neue Mail)
-- Archiv Journal: Journal-Brücke nimmt an (Port), Spool leer, keine
-  Fehler (Zähler aus /srv/hv/archive/state/journal.json)
+- Archiv Journal: Socket lauscht (havora-archive-journal.socket) und die
+  Brücke antwortet auf den Milter-Handshake (CRIT sonst: Stalwart weist
+  vorläufig ab, 451), keine Milter-Fehler im Log von Stalwart der letzten
+  15 min (WARN), Spool leer, keine Fehler (Zähler aus
+  /srv/hv/archive/state/journal.json)
 - Archiv Integrität: letzte Prüfung (havora-archive verify, Timer
   wöchentlich): CRIT bei veränderten Mails, WARN wenn älter als 8 Tage
 - Archiv Aufbewahrung: Trigger der Datenbank, keine Frist kürzer als
@@ -16,11 +19,13 @@ Eine Zeile je Dienst im Format des Checkmk-Local-Checks ohne Präfix:
 
 Umgebung für Tests: HAVORA_ARCHIVE_INFO (JSON statt havora-archive info),
 HAVORA_ARCHIVE_UNITS (JSON {unit: zustand}), HAVORA_ARCHIVE_STATE,
-HAVORA_HOME, HAVORA_ARCHIVE_CONF, HAVORA_ARCHIVE_NOW, HAVORA_ARCHIVE_PORT_OK.
+HAVORA_HOME, HAVORA_ARCHIVE_CONF, HAVORA_ARCHIVE_NOW, HAVORA_ARCHIVE_PORT_OK,
+HAVORA_ARCHIVE_MILTER_ERRORS (Anzahl statt journalctl).
 """
 import json
 import os
 import socket
+import struct
 import subprocess
 import time
 from pathlib import Path
@@ -32,7 +37,12 @@ CONF = Path(os.environ.get("HAVORA_ARCHIVE_CONF", "/etc/havora/archive.json"))
 NOW = float(os.environ.get("HAVORA_ARCHIVE_NOW") or time.time())
 UNITS = ["havora-archive-db.service", "havora-archive-index.service", "havora-archive-piler.service",
          "havora-archive-journal.service"]
+SOCKET = "havora-archive-journal.socket"
 USER = "hv-archive"
+# Fehler-Ereignisse von Stalwart zu einem Milter (Verbindung, Zeitlimit,
+# Protokoll); im Log als „(milter.io-error)“ usw.
+MILTER_ERRORS = r"\(milter\.(io-error|timeout|disconnected|frame-invalid|frame-too-large|unexpected-response|parse-error)\)"
+MILTER_WINDOW = "-15min"
 
 
 def line(state, name, text, metrics="-"):
@@ -60,7 +70,7 @@ def unit_states():
     if forced:
         return json.loads(forced)
     states = {}
-    for unit in UNITS:
+    for unit in UNITS + [SOCKET]:
         try:
             done = subprocess.run(["systemctl", "--user", "-M", f"{USER}@", "show", "-P", "ActiveState", unit],
                                   stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
@@ -82,21 +92,47 @@ def archive_info():
 
 
 def port_ok():
+    """Milter-Handshake (OPTNEG): Das Socket nimmt auch ohne laufende Brücke an
+    (Backlog, Socket-Aktivierung); erst die Antwort zeigt, dass sie arbeitet.
+    Eine Verbindung startet die Brücke ggf. (systemd), daher bis 20 s."""
     forced = os.environ.get("HAVORA_ARCHIVE_PORT_OK")
     if forced is not None:
         return forced == "1"
     try:
-        with socket.create_connection(("127.0.0.1", 7358), timeout=3):
-            return True
+        with socket.create_connection(("127.0.0.1", 7358), timeout=20) as s:
+            s.sendall(struct.pack("!I", 13) + b"O" + struct.pack("!III", 6, 0, 0))
+            head = s.recv(5)
+            ok = len(head) == 5 and head[4:5] == b"O"
+            s.sendall(struct.pack("!I", 1) + b"Q")
+            return ok
     except OSError:
         return False
+
+
+def milter_errors():
+    """Milter-Fehler im Log von Stalwart (havora-mail) der letzten 15 min; None, wenn nicht lesbar.
+
+    Nur die passenden Zeilen (journalctl --grep), nicht das ganze Log.
+    """
+    forced = os.environ.get("HAVORA_ARCHIVE_MILTER_ERRORS")
+    if forced is not None:
+        return int(forced)
+    try:
+        done = subprocess.run(["journalctl", "-q", "--no-pager", "-o", "cat", "-t", "stalwart",
+                               "--since", MILTER_WINDOW, "--grep", MILTER_ERRORS],
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if done.returncode != 0 and done.stderr.strip():
+        return None
+    return sum(1 for text in done.stdout.splitlines() if text.strip())
 
 
 def main():
     conf = load(CONF) or {}
     quiet_hours = (conf.get("monitoring") or {}).get("max_quiet_hours", 72)
     states = unit_states()
-    down = [u.removesuffix(".service") for u, s in states.items() if s != "active"]
+    down = [u.removesuffix(".service") for u, s in states.items() if s != "active" and u != SOCKET]
     try:
         info = archive_info()
     except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as e:
@@ -123,13 +159,22 @@ def main():
     journal = load(HOME / "state" / "journal.json") or {}
     spool = int(journal.get("spool") or 0)
     failed = int(journal.get("failed") or 0)
-    metrics = f"spool={spool};1;50|failed={failed}"
-    if not port_ok():
-        line(CRIT, "Archiv Journal", "Journal-Brücke nimmt nicht an (127.0.0.1:7358); Stalwart weist Mail "
-             "vorläufig ab, solange sie fehlt", metrics)
+    errors = milter_errors()
+    metrics = f"spool={spool};1;50|failed={failed}|milter_errors={errors or 0};1"
+    socket_state = states.get(SOCKET, "active")
+    if socket_state != "active":
+        line(CRIT, "Archiv Journal", f"Socket der Journal-Brücke nicht aktiv ({SOCKET}: {socket_state}); "
+             "Stalwart weist Mail vorläufig ab (451), solange es fehlt", metrics)
+    elif not port_ok():
+        line(CRIT, "Archiv Journal", "Journal-Brücke antwortet nicht (Milter auf 127.0.0.1:7358); Stalwart "
+             "weist Mail vorläufig ab (451), solange sie fehlt", metrics)
     elif failed:
         line(CRIT, "Archiv Journal", f"{failed} Mails weder archiviert noch im Spool (tempfail an Stalwart), "
              f"zuletzt: {journal.get('last_error_text')}", metrics)
+    elif errors:
+        line(WARN, "Archiv Journal", f"{errors} Milter-Fehler im Log von Stalwart in den letzten 15 min "
+             "(Journal-Brücke bzw. Virenscan nicht erreichbar oder zu langsam; Mails wurden vorläufig "
+             "abgewiesen): journalctl -t stalwart -g milter", metrics)
     elif spool:
         line(WARN, "Archiv Journal", f"{spool} Mails im Spool (piler nimmt nicht an: "
              f"{journal.get('last_error_text')}), werden nachgeliefert", metrics)
