@@ -15,7 +15,8 @@
 # Ports nur für die vorgesehenen Dienstnutzer; Löschen vor Ablauf nicht
 # möglich (piler, WebUI, pilerpurge, Frist verkürzen); Integritätsprüfung
 # erkennt ein geändertes Bit; Export (Z3); Spool bei ausgefallenem piler,
-# 451 ohne Journal-Brücke; Neustart. Danach VM löschen (--keep: behalten).
+# Socket-Aktivierung (Neustart der Brücke ohne 451), 451 und CRIT ohne
+# Socket, danach WARN (Milter-Fehler bei Stalwart); Neustart. Danach VM löschen (--keep: behalten).
 #
 # Aufruf: run-e2e.sh <eingabe> [--keep]
 # <eingabe>: aus tests/vm/eingabe.sh
@@ -80,9 +81,11 @@ healthy_wait() {
 	for _ in $(seq 60); do healthy "$@" >/dev/null 2>&1 && break; sleep 10; done
 	healthy "$@"
 }
+# Nach dem Ausfalltest zählt Archiv Journal 15 min lang die Milter-Fehler
+# von Stalwart (WARN); das ist gewollt und hier erlaubt
 status_ok() {
 	sut "/usr/lib/check_mk_agent/local/havora" | grep '"Havora Archiv' | tee /dev/stderr >"$out-status.txt"
-	[ "$(wc -l <"$out-status.txt")" -eq 4 ] && ! grep -qE '^[123] ' "$out-status.txt"
+	[ "$(wc -l <"$out-status.txt")" -eq 4 ] && ! grep -E '^[123] ' "$out-status.txt" | grep -qv '^1 "Havora Archiv Journal" .*Milter-Fehler im Log von Stalwart'
 }
 
 if [ -z "${SKIP_SETUP:-}" ]; then
@@ -161,7 +164,8 @@ check "Legal Hold: anlegen und anzeigen" sut "havora-archive legal-hold add e2e-
 
 echo "== Ausfälle"
 check "piler gestoppt: Spool, WARN, Nachlieferung" ae spool
-check "Journal-Brücke gestoppt: Stalwart 451" ae journal-down
+check "Socket-Aktivierung: Brücke gestoppt bzw. im Neustart, Stalwart nimmt an" ae journal-restart
+check "Socket und Brücke gestoppt: Stalwart 451, CRIT; danach WARN (Milter-Fehler)" ae journal-down
 check "Status: Archiv, Journal, Integrität, Aufbewahrung OK" status_ok
 check "Idempotenz nach den Prüfungen: apply -n leer" sut "havora apply -n | grep -qx 'Keine Änderungen.'"
 sut "echo MESSUNG Speicher: piler \$(systemctl --user -M hv-archive@ show -P MemoryCurrent havora-archive-piler.service), MariaDB \$(systemctl --user -M hv-archive@ show -P MemoryCurrent havora-archive-db.service), Manticore \$(systemctl --user -M hv-archive@ show -P MemoryCurrent havora-archive-index.service), Brücke \$(systemctl --user -M hv-archive@ show -P MemoryCurrent havora-archive-journal.service) Byte" | sed 's/^/       /'

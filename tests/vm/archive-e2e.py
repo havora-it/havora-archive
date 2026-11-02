@@ -526,11 +526,23 @@ def step_spool():
     print("OK nach dem Start von piler nachgeliefert, Spool leer")
 
 
+def journal_status():
+    status = subprocess.run(["/usr/share/havora/modules/archive/bin/status"], capture_output=True, text=True).stdout
+    found = re.search(r'^(\d) "Archiv Journal" (.*)$', status, re.M)
+    if not found:
+        fail(f"kein Statusdienst Archiv Journal: {status}")
+    return int(found.group(1)), found.group(2)
+
+
 def step_journal_down():
-    """Journal-Brücke aus: Stalwart weist vorläufig ab (451), nichts geht am Archiv vorbei."""
+    """Socket und Brücke aus: Stalwart weist vorläufig ab (451), Status CRIT; danach WARN (Milter-Fehler)."""
     ctl = ["systemctl", "--user", "-M", "hv-archive@"]
-    subprocess.run([*ctl, "stop", "havora-archive-journal.service"], check=True)
+    subprocess.run([*ctl, "stop", "havora-archive-journal.socket", "havora-archive-journal.service"], check=True)
     try:
+        state_, text = journal_status()
+        if state_ != 2 or "Socket der Journal-Brücke nicht aktiv" not in text:
+            fail(f"Status ohne Socket nicht CRIT: {state_} {text}")
+        print(f"OK Socket aus: Archiv Journal CRIT ({text[:80]})")
         raw, _ = raw_mail(f"<e2e-anna@{domain()}>", [f"e2e-bert@{domain()}"], "archiv-ohne-bruecke")
         try:
             submit("e2e-anna", [f"e2e-bert@{domain()}"], raw)
@@ -541,7 +553,40 @@ def step_journal_down():
         else:
             fail("Stalwart hat ohne Journal-Brücke angenommen")
     finally:
-        subprocess.run([*ctl, "start", "havora-archive-journal.service"], check=True, timeout=600)
+        subprocess.run([*ctl, "start", "havora-archive-journal.socket", "havora-archive-journal.service"],
+                       check=True, timeout=600)
+    state_, text = journal_status()
+    if state_ != 1 or "Milter-Fehler im Log von Stalwart" not in text:
+        fail(f"Status nach dem Ausfall nicht WARN (Milter-Fehler): {state_} {text}")
+    print(f"OK danach Archiv Journal WARN ({text[:80]})")
+
+
+def step_journal_restart():
+    """Socket-Aktivierung: Brücke gestoppt bzw. im Neustart, Stalwart nimmt trotzdem an (kein 451)."""
+    ctl = ["systemctl", "--user", "-M", "hv-archive@"]
+    listener = subprocess.run(["ss", "-Hltnp", "sport = :7358"], capture_output=True, text=True).stdout
+    if "systemd" not in listener or "pasta" in listener or "rootlessport" in listener:
+        fail(f"127.0.0.1:7358 hält nicht systemd: {listener}")
+    print(f"OK 127.0.0.1:7358 hält systemd ({' '.join(listener.split())[:80]})")
+    before = json.loads(Path("/srv/hv/archive/state/journal.json").read_text()).get("started")
+    # 1. Brücke gestoppt, Socket aktiv: die erste Mail startet sie
+    subprocess.run([*ctl, "stop", "havora-archive-journal.service"], check=True)
+    step_send_one("aktiviert", "e2e-anna", f"e2e-bert@{domain()}")
+    active = subprocess.run([*ctl, "is-active", "havora-archive-journal.service"], capture_output=True,
+                            text=True).stdout.strip()
+    if active not in ("active", "activating"):
+        fail(f"Brücke nach Mail nicht gestartet: {active}")
+    print(f"OK Brücke gestoppt: Mail angenommen, Brücke per Socket gestartet ({active})")
+    # 2. Neustart wie auto-update/apply, währenddessen Mails
+    subprocess.run([*ctl, "restart", "--no-block", "havora-archive-journal.service"], check=True)
+    for i in range(3):
+        step_send_one(f"neustart-{i}", "e2e-anna", f"e2e-bert@{domain()}")
+        time.sleep(1)
+    step_wait("aktiviert", "neustart-0", "neustart-1", "neustart-2")
+    after = json.loads(Path("/srv/hv/archive/state/journal.json").read_text()).get("started")
+    if after == before:
+        fail("Brücke wurde nicht neu gestartet (journal.json started unverändert)")
+    print("OK Neustart der Brücke: alle Mails angenommen und archiviert, kein 451")
 
 
 def step_count():
@@ -557,7 +602,8 @@ def main():
              "local-login": step_local_login_denied, "ports": step_ports,
              "forged-remote-user": step_forged_remote_user, "delete-denied": step_delete_denied,
              "webui-delete": lambda: step_webui_delete_denied(*args), "tamper": step_tamper,
-             "export": step_export, "spool": step_spool, "journal-down": step_journal_down, "count": step_count}
+             "export": step_export, "spool": step_spool, "journal-down": step_journal_down,
+             "journal-restart": step_journal_restart, "count": step_count}
     steps[sys.argv[1]]()
 
 
