@@ -11,7 +11,7 @@
 #   MAIL_SRC: Verzeichnis von freehold-mail für das Paket (Standard: das aus
 #     dem Arbeitsbereich im aktuellen Stand), bis der Journal-Milter auf main ist
 #   CORE_SRC: Verzeichnis von freehold-core, dessen havora-core/-host statt
-#     der aus havora-testing installiert werden (z. B. sockets vor 0.27.0)
+#     der aus havora-testing installiert werden (z. B. sockets vor 0.29.0)
 set -eu
 ws=$(cd "$1" && pwd)
 mkdir -p "$2"

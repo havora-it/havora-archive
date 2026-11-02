@@ -2,7 +2,7 @@ havora-archive (0.2.0) unstable; urgency=medium
 
   * Journal-Brücke per Socket-Aktivierung (ADR 0028, Entscheidung A2):
     havora-archive-journal.socket (127.0.0.1:7358) beim Dienstnutzer
-    hv-archive (Modulvertrag sockets, havora-core 0.27.0), die Brücke
+    hv-archive (Modulvertrag sockets, havora-core 0.29.0), die Brücke
     übernimmt es über LISTEN_FDS; kein PublishPort 7358 mehr am Pod.
     Neustarts (auto-update, apply) sind für Stalwart unsichtbar. Ohne
     Brücke bleibt 451, kein Fallback-Postfach.
