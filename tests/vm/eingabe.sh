@@ -10,6 +10,8 @@
 #     Testdateien je REF (Standard origin/main)
 #   MAIL_SRC: Verzeichnis von freehold-mail für das Paket (Standard: das aus
 #     dem Arbeitsbereich im aktuellen Stand), bis der Journal-Milter auf main ist
+#   CORE_SRC: Verzeichnis von freehold-core, dessen havora-core/-host statt
+#     der aus havora-testing installiert werden (z. B. sockets vor 0.27.0)
 set -eu
 ws=$(cd "$1" && pwd)
 mkdir -p "$2"
@@ -32,6 +34,9 @@ build() {
 }
 build archive "$repo"
 build mail "${MAIL_SRC:-$ws/freehold-mail}"
+if [ -n "${CORE_SRC:-}" ]; then
+	build core "$CORE_SRC"
+fi
 
 take() {
 	git -C "$ws/freehold-$1" show "$ref:$2" >"$out/${3:-$(basename "$2")}"

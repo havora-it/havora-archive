@@ -105,14 +105,14 @@ if [ -z "${SKIP_SETUP:-}" ]; then
 	sut "systemctl stop e2e-backend.service" 2>/dev/null
 	sut "printf 'smtp_password: e2e-platzhalter-smtp\n' >>/root/secrets.yaml && sed 's/__TANG_THP__/$thp/' /root/e2e/havora.yaml >/root/havora.yaml"
 	check "Antwortdatei mit Wurzel der ACME-CA" pc antwortdatei
-	check "Pakete: Minimalausstattung aus havora-testing, havora-mail und havora-archive aus der Eingabe" sut "DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -qq -y $packages /root/e2e/havora-mail_*.deb /root/e2e/havora-archive_*.deb"
+	check "Pakete: Minimalausstattung aus havora-testing, havora-mail und havora-archive aus der Eingabe" sut "DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -qq -y $packages \$(ls /root/e2e/havora-core_*.deb /root/e2e/havora-host_*.deb 2>/dev/null) /root/e2e/havora-mail_*.deb /root/e2e/havora-archive_*.deb"
 	sut "dpkg-query -W 'havora-*'" | sed 's/^/       Stand: /'
 	check "Images des Archivs (${IMAGES:-freehold-images})" sut "sh /root/e2e/images.sh ${IMAGES:-}"
 else
 	echo "== VM $vmid aus einem früheren Lauf: nur havora-mail und havora-archive aus der Eingabe neu"
 	scp $ssh_opts -q "$input"/* "root@$ip:/root/e2e/"
 	sut "cd /root/e2e && cp archive-e2e.py milter_client.py /root/"
-	check "Pakete aus der Eingabe" sut "DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -qq -y --reinstall /root/e2e/havora-mail_*.deb /root/e2e/havora-archive_*.deb"
+	check "Pakete aus der Eingabe" sut "DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -qq -y --reinstall \$(ls /root/e2e/havora-core_*.deb /root/e2e/havora-host_*.deb 2>/dev/null) /root/e2e/havora-mail_*.deb /root/e2e/havora-archive_*.deb"
 fi
 [ "$failed" -eq 0 ] || { echo "== Abbruch: Aufbau gescheitert ($failed Fehler)"; exit 1; }
 
