@@ -1,0 +1,6 @@
+#!/bin/sh
+# retention.check (havora module purge, havora-core >= 0.50.0): Exit 1,
+# solange archivierte Mails in der Aufbewahrungsfrist liegen oder ein Legal
+# Hold besteht; Begründung auf stdout. Die Konfiguration auf stdin wird
+# nicht gebraucht.
+exec /usr/sbin/havora-archive retention-check </dev/null
