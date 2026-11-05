@@ -8,7 +8,8 @@ Secrets werden zufällig erzeugt, Fakten fest vorgegeben.
 
 Aufruf: render.py <arbeitsbereich> <ausgabe> [antwortdatei]
   <arbeitsbereich>: Verzeichnis mit freehold-core, freehold-identity,
-  freehold-proxy und freehold-crowdsec (jeweils Stand im Verzeichnis)
+  freehold-proxy, freehold-crowdsec, freehold-mail und freehold-mariadb
+  (jeweils Stand im Verzeichnis)
 """
 import shutil
 import sys
@@ -26,7 +27,7 @@ import yaml  # noqa: E402
 from havora import secretgen  # noqa: E402
 from havora.check import active_modules, check  # noqa: E402
 from havora.modules import load_modules  # noqa: E402
-from havora.plan import ldap_accounts, oidc_clients  # noqa: E402
+from havora.plan import databases, ldap_accounts, oidc_clients  # noqa: E402
 from havora.render import Renderer, smtp_clients  # noqa: E402
 from havora.schema import compose  # noqa: E402
 from havora.secretstore import SecretStore  # noqa: E402
@@ -38,7 +39,7 @@ work = Path(tempfile.mkdtemp())
 modules_dir = work / "modules"
 shutil.copytree(ws / "freehold-core" / "modules" / "host", modules_dir / "host")
 for name, repo in (("identity", "freehold-identity"), ("proxy", "freehold-proxy"), ("crowdsec", "freehold-crowdsec"),
-                   ("mail", "freehold-mail")):
+                   ("mail", "freehold-mail"), ("mariadb", "freehold-mariadb")):
     shutil.copytree(ws / repo / "module", modules_dir / name)
 shutil.copytree(here.parent / "module", modules_dir / "archive")
 modules = load_modules(modules_dir)
@@ -53,6 +54,9 @@ if not result.ok:
 active = active_modules(result.config, modules)
 store = SecretStore(work / "state", secrets)
 clients = oidc_clients(active, result.config, FACTS, store)
+for db in databases(active):
+    if store.get(db["secret"]) is None:
+        store.put(db["secret"], secretgen.generate("password"))
 for module in active.values():
     wanted = module.meta["secrets"] + [{"name": c["secret"], "type": "password"}
                                        for c in clients if c["module"] == module.name]

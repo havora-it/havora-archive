@@ -22,25 +22,25 @@ php -l /tmp/config-site.php
 python3 -m pytest -q -p no:cacheprovider tests
 dpkg-buildpackage -us -uc -b >/dev/null
 lintian --fail-on error,warning ../havora-archive_*.deb
-# Platzhalter für havora-core, havora-host, havora-identity, havora-proxy
+# Platzhalter für havora-core, havora-host, havora-identity, havora-mariadb, havora-proxy
 # (eigene Repos) und podman (der Installationstest startet keinen
 # Container). Version ist die Mindestversion aus debian/control
-for p in havora-core havora-host havora-identity havora-proxy podman; do
+for p in havora-core havora-host havora-identity havora-mariadb havora-proxy podman; do
 	v=$(sed -n "s/.*$p (>= \([^)]*\)).*/\1/p" debian/control | head -n1)
 	mkdir -p /tmp/$p/DEBIAN
 	printf "Package: %s\nVersion: %s\nArchitecture: all\nMaintainer: Test <test@example.org>\nDescription: Platzhalter\n" $p "${v:-0.0.0}" > /tmp/$p/DEBIAN/control
 	dpkg-deb -b /tmp/$p /tmp/$p.deb >/dev/null
 done
 DEBIAN_FRONTEND=noninteractive apt-get install -qq -y /tmp/havora-core.deb /tmp/havora-host.deb \
-	/tmp/havora-identity.deb /tmp/havora-proxy.deb /tmp/podman.deb >/dev/null
+	/tmp/havora-identity.deb /tmp/havora-mariadb.deb /tmp/havora-proxy.deb /tmp/podman.deb >/dev/null
 DEBIAN_FRONTEND=noninteractive apt-get install -qq -y ../havora-archive_*.deb >/dev/null
 m=/usr/share/havora/modules/archive
-for f in module.yaml schema.json bin/status container/piler-start container/journal.py \
+for f in module.yaml schema.json bin/status bin/retention bin/purge container/piler-start container/journal.py \
 	quadlet/havora-archive.pod quadlet/havora-archive-piler.container quadlet/havora-archive-journal.container \
 	templates/piler.conf.j2 templates/config-site.php.j2 templates/archive.nft.j2; do
 	test -f "$m/$f"
 done
-test -x $m/bin/status && test -x $m/container/piler-start && test -x $m/container/journal.py
+test -x $m/bin/status && test -x $m/bin/retention && test -x $m/bin/purge && test -x $m/container/piler-start && test -x $m/container/journal.py
 test -x /usr/sbin/havora-archive
 u=/usr/lib/systemd/system
 systemd-analyze verify $u/havora-archive-setup.service $u/havora-archive-setup.timer \

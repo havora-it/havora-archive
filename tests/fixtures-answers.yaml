@@ -31,4 +31,5 @@ smtp:
   senders: {identity: "Anmeldung <sso@e2e.example.org>"}
 mail: {}
 archive: {}
-modules: {optional: [archive]}
+# archive ist Basismodul (kein Eintrag in modules.optional)
+modules: {optional: []}

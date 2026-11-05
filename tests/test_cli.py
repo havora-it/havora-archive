@@ -1,7 +1,6 @@
 """sbin/havora-archive: SQL der Aufbewahrung, Argumente."""
 import importlib.machinery
 import importlib.util
-import re
 from pathlib import Path
 
 import pytest
@@ -26,11 +25,89 @@ def test_retention_sql_end_of_year():
     assert text.strip().endswith(";")
 
 
-def test_grants_without_drop_and_trigger():
-    grant = re.search(r"GRANT (.*?) ON piler", cli.GRANTS, re.S).group(1)
-    privileges = {p.strip() for p in grant.split(",")}
-    assert "DROP" not in privileges and "TRIGGER" not in privileges and "ALL PRIVILEGES" not in privileges
-    assert "REVOKE ALL PRIVILEGES ON piler.* FROM 'piler'@'%';" in cli.GRANTS
+def test_sql_as_owner_password_not_on_command_line(tmp_path, monkeypatch):
+    conf = tmp_path / "archive-db.env"
+    conf.write_text("# Kommentar\nARCHIVE_DB_USER=piler\nARCHIVE_DB_PASSWORD=Geheim123\nARCHIVE_DB_NAME=piler\n")
+    monkeypatch.setattr(cli, "DB_CONF", conf)
+    calls = []
+
+    class Done:
+        returncode, stdout, stderr = 0, b"1\n", b""
+
+    def podman(*args, **kw):
+        calls.append((args, kw))
+        return Done()
+
+    monkeypatch.setattr(cli, "podman", podman)
+    assert cli.sql("SELECT 1;") == "1\n"
+    args, kw = calls[0]
+    assert "Geheim123" not in " ".join(args)
+    assert args[:5] == ("exec", "-i", "-e", "MYSQL_PWD", "havora-archive-piler")
+    assert args[args.index("-h") + 1] == "169.254.1.3" and args[args.index("-u") + 1] == "piler"
+    assert kw["env"] == {"MYSQL_PWD": "Geheim123"} and kw["input"] == b"SELECT 1;"
+
+
+def test_no_grants_of_its_own():
+    """Rechte vergibt havora-mariadb (Eigentümer ALL; Laufzeitkonto F2), nicht setup."""
+    assert not hasattr(cli, "GRANTS")
+
+
+def test_retention_check(monkeypatch, tmp_path, capsys):
+    answers = {}
+    monkeypatch.setattr(cli, "rows", lambda q: answers["legal" if "legal_hold" in q else "meta"])
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    answers.update(meta=[["0", "0"]], legal=[["0"]])
+    assert cli.cmd_retention_check(None) == 0
+    answers.update(meta=[["3", "2082758400"]], legal=[["0"]])
+    assert cli.cmd_retention_check(None) == 1
+    assert "3 Mails in der Frist, die späteste bis 2035-12-31" in capsys.readouterr().out
+    answers.update(meta=[["0", "0"]], legal=[["2"]])
+    assert cli.cmd_retention_check(None) == 1
+    assert "Legal Hold für 2 Adressen" in capsys.readouterr().out
+
+
+def test_retention_check_without_database(monkeypatch, tmp_path, capsys):
+    def fail(q):
+        raise cli.Fail("Container läuft nicht")
+
+    monkeypatch.setattr(cli, "rows", fail)
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    # leerer Store: nichts aufzubewahren
+    (tmp_path / "store" / "data").mkdir(parents=True)
+    assert cli.cmd_retention_check(None) == 0
+    mail = tmp_path / "store" / "data" / "00" / "abc" / "4000000000.m"
+    mail.parent.mkdir(parents=True)
+    mail.write_bytes(b"x")
+    assert cli.cmd_retention_check(None) == 1
+    assert "Frist nicht prüfbar" in capsys.readouterr().out
+
+
+def test_purge_hook(monkeypatch, tmp_path, capsys):
+    conf = tmp_path / "archive.json"
+    conf.write_text('{"auditor_group": "havora-archive-auditors", "admin_group": "havora-archive-admins"}')
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "setup.json").write_text("{}")
+    monkeypatch.setattr(cli, "CONF", conf)
+    monkeypatch.setattr(cli, "STATE", state)
+    calls = []
+
+    class Done:
+        def __init__(self, rc):
+            self.returncode = rc
+
+    def samba(*args, check=True):
+        calls.append(args)
+        if args[2] == "show":
+            return Done(0 if args[3] == "havora-archive-auditors" else 255)
+        return Done(0)
+
+    monkeypatch.setattr(cli, "samba", samba)
+    assert cli.cmd_purge_hook(None) == 0
+    assert ("samba-tool", "group", "delete", "havora-archive-auditors") in calls
+    assert ("samba-tool", "group", "delete", "havora-archive-admins") not in calls
+    assert not state.exists()
+    assert "piler.key" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("address, ok", [("anna@muster.de", True), ("x'; DROP TABLE metadata; --@a", False),
