@@ -28,7 +28,7 @@ build() {
 	podman run --rm -v "$2:/src:ro,Z" -v "$work/$1:/out:Z" docker.io/library/debian:trixie sh -c '
 		set -e
 		apt-get update -qq >/dev/null
-		DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends build-essential debhelper fakeroot >/dev/null
+		DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends build-essential debhelper fakeroot dh-python python3 python3-jinja2 python3-jsonschema python3-yaml >/dev/null
 		cp -a /src /b && cd /b && dpkg-buildpackage -us -uc -b >/tmp/bau.log 2>&1 || { tail -20 /tmp/bau.log; exit 1; }; cp ../*.deb /out/'
 	cp "$work/$1"/*.deb "$out/"
 }
