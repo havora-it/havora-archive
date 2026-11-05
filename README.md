@@ -1,6 +1,6 @@
 # freehold-archive
 
-Mailarchiv von Havora Workspace (Paket `havora-archive`, Modul `archive`, optional) auf Basis von **mailpiler Community Edition** (GPL-3.0-only), ab Werk auf die GoBD ausgerichtet. Entscheidung und Begründung: ADR 0028 in `freehold-docs`. Kundenvorlage: `kunden/verfahrensdokumentation-mailarchiv.md`.
+Mailarchiv von Havora Workspace (Paket `havora-archive`, Modul `archive`, **Basismodul**) auf Basis von **mailpiler Community Edition** (GPL-3.0-only); unterstützt die GoBD technisch, ohne Konformitätszusage (Havora liefert eine technische Beschreibung als Grundlage, keine Verfahrensdokumentation). Entscheidung und Begründung: ADR 0028 in `freehold-docs`. Kundenvorlage: `kunden/verfahrensdokumentation-mailarchiv.md`.
 
 **Keine Rechtsberatung:** Das Modul liefert Technik (vollständig, unverändert, Fristen, Zugriff, Export). Fristen, Verfahrensdokumentation, Datenschutz und Mitbestimmung verantwortet der Kunde.
 
@@ -16,24 +16,31 @@ Stalwart (havora-mail, Network=host)
 │        ▼                                                                  │
 │ havora-archive-piler     piler-smtp → piler (Store: zlib + Verschlüsselung│
 │                          + SHA-256), WebUI nginx/php-fpm :80              │
-│ havora-archive-db        MariaDB 11.8 (Metadaten, Trigger der Aufbewahrung)│
 │ havora-archive-index     Manticore 25 (Volltextsuche)                     │
 └───────────────────────────────────────────────────────────────────────────┘
   ▲ 127.0.0.1:18090 (nftables: nur hv-proxy und root)
 havora-proxy (Caddy) archive.<domain>, forward_auth über Authelia (2FA) → Remote-User
+  │ 169.254.1.3:3306 (pasta, = 127.0.0.1 des Hosts)
+  ▼
+havora-mariadb (hv-mariadb): Datenbank piler (Metadaten, Trigger der Aufbewahrung)
 ```
+
+- **Basismodul** (Entscheidung 2026-11-05): aktiv, sobald das Paket installiert ist. Es kommt mit havora-mail über die Modulabhängigkeit (`requires: [archive]` in havora-mail, havora-einrichten installiert es mit), nicht über ein `Depends` im Paket havora-mail. Abhängig von `host`, `identity`, `proxy`, `mariadb` (nicht `mail`: Zyklus).
 
 - **Rootless** als `hv-archive`, alle Container im Pod `havora-archive`; auf dem Host nur 127.0.0.1:18090 (WebUI, Pod) und 127.0.0.1:7358 (Milter, per Socket-Aktivierung: `havora-archive-journal.socket` beim Dienstnutzer, die Brücke übernimmt es über `LISTEN_FDS`). piler-smtp ist auf dem Host nicht erreichbar.
 - **Journal:** Jede Mail, die Stalwart annimmt (von außen, 587/465, Webmailer über JMAP, Kalender-Einladungen), geht vor der 250-Antwort samt Envelope an die Brücke. Sie liefert sie mit denselben Envelope-Empfängern an piler (`X-Piler-Envelope-To`), sonst in ihren Spool (`/srv/hv/archive/state/spool`, Nachlieferung jede Minute). Ist die Brücke nicht erreichbar, weist Stalwart vorläufig ab (451; kein Fallback-Postfach, ADR 0028 Entscheidung A2). Neustarts der Brücke (auto-update, apply) sind dank Socket-Aktivierung unsichtbar: Verbindungen warten im Backlog. Statusdienst „Archiv Journal“: CRIT, wenn das Socket nicht lauscht oder die Brücke nicht auf den Milter-Handshake antwortet; WARN bei Milter-Fehlern im Log von Stalwart (letzte 15 min). Die Mail bleibt Byte für Byte erhalten; davor nur `X-Havora-Journal-Token` (für piler) und `X-Havora-Journal` (Envelope-Absender, Zeit, Client, Anmeldung). Nicht im Archiv: von Stalwart selbst erzeugte Mails (Bounces, Abwesenheit, Sieve-Weiterleitung), Systemmails der Havora-Dienste (`archive.system_mail`).
-- **Unveränderbarkeit:** piler speichert jede Mail verschlüsselt (`/srv/hv/archive/etc/piler.key`) mit SHA-256; `havora-archive setup` legt Trigger an (kein Löschen vor Ablauf, Frist nie unter `retention_years` ab Jahresende, Prüfsummen fest) und nimmt dem Konto `piler` DROP und TRIGGER. Wöchentlich `havora-archive verify`.
+- **Unveränderbarkeit:** piler speichert jede Mail verschlüsselt (`/srv/hv/archive/etc/piler.key`) mit SHA-256; `havora-archive setup` legt als Eigentümer der Datenbank Trigger an (kein Löschen vor Ablauf, Frist nie unter `retention_years` ab Jahresende, Prüfsummen fest). Wöchentlich `havora-archive verify`.
+- **Datenbank:** `piler` im gemeinsamen MariaDB (havora-mariadb, ADR 0030, `databases: [{name: piler, engine: mariadb}]`). Der Eigentümer hat dort alle Rechte auf die Datenbank; sein Passwort liegt für `setup` nur in `/etc/havora/archive-db.env` (root, 0600) und geht per Umgebung an den MariaDB-Client im Container. **Laufzeitkonto (F2, offen):** Sobald havora-core `databases: runtime_account` kann (0.51.0), bekommt mailpiler ein Konto ohne `DROP`/`TRIGGER`/`ALTER`; die Templates nehmen es dann von selbst (`database('piler').runtime_user`). Es braucht `CREATE`, `INDEX` und `CREATE VIEW` für das Schema beim ersten Start (`container/piler-start`, 39 Tabellen, 25 Indizes, 2 Views). Bis dahin schützen die Trigger gegen das WebUI und die Anwendung, nicht gegen den Eigentümer; dagegen Snapshots und das Replikat.
 - **Zugriff:** nur SSO (Authelia mit 2FA → `Remote-User` → LDAP-Abfrage im WebUI). Nutzer sehen Mails ihrer Adressen (`mail`, `proxyAddresses`, Gruppen mit Mail, direkte Mitgliedschaft), **Prüfer** (`havora-archive-auditors`) alle samt Bcc, **Verwalter** (`havora-archive-admins`) Einstellungen ohne Mails. Lokale Konten gesperrt, `login.php` 403. Die Sitzung des WebUI hängt an `Remote-User` (anderer Nutzer im selben Browser → neue Sitzung).
+- **Aufbewahrungspflicht und purge:** `retention` in `module.yaml`: `havora module purge archive` verweigert, solange eine Mail in der Frist liegt oder ein Legal Hold besteht (`havora-archive retention-check`); ist die Datenbank nicht erreichbar, zählt ein nicht leerer Store als aufzubewahren. Übergehen nur interaktiv (havora-core). `hooks.purge` entfernt die AD-Gruppen der Rollen und `/var/lib/havora-archive` und weist auf `piler.key` hin.
+- **Secrets:** `archive_journal` (Token Brücke → piler) mit `rotate: restart` (beide Container neu). Das Datenbank-Passwort `db_piler` gehört zu havora-mariadb. **`piler.key` ist kein havora-Secret und wird nie rotiert:** Er verschlüsselt jede archivierte Mail (`/srv/hv/archive/etc/piler.key`, Dataset `archive`, mitrepliziert); ohne ihn sind Mails im Store und im Replikat unlesbar.
+- **Erreichbarkeit:** `archive.public: true` (Entscheidung 2026-11-05, F4): öffentlich wie der Webmailer, nur mit Anmeldung über Authelia (2FA, `import havora-route-auth`). Kein eigenes Login im Archiv, deshalb keine eigenen CrowdSec-Snippets: Fehlanmeldungen sieht CrowdSec bei Authelia, Scans bei Caddy/AppSec.
 - **DSGVO:** Web-Bibliotheken im Image lokal (kein CDN), Manticore ohne Telemetrie.
 
 ## Antwortdatei
 
 ```yaml
-modules: {optional: [archive]}     # bzw. havora module enable archive
-archive:
+archive:                           # Basismodul: kein Eintrag in modules.optional
   retention_years: 10              # 6–30, ab Ende des Eingangsjahres (§ 147 Abs. 4 AO)
   purge_expired: false             # nach Ablauf löschen (pilerpurge), außer Legal Hold
   system_mail: false               # Mails der Havora-Dienste (havora-smtp-<modul>) archivieren
@@ -45,7 +52,7 @@ archive:
   log_level: info
 ```
 
-Adresse `archive.<domain>` (übersteuerbar mit `domain.hostnames.archive`). Ohne havora-mail warnt `validate`: dann kommt nichts ins Archiv.
+Adresse `archive.<domain>`, übersteuerbar mit `domain.hostnames.archive` (z. B. `archiv` für `archiv.<domain>`; der Schlüssel bleibt `archive`, eine andere Vorgabe als der Schlüssel kann ein Modul nicht setzen, das wäre Sache des Einrichtungsassistenten bzw. von havora-core). Ohne havora-mail warnt `validate`: dann kommt nichts ins Archiv.
 
 ## Befehle (root)
 
@@ -55,7 +62,9 @@ havora-archive verify                   alle Mails entschlüsseln und SHA-256 pr
 havora-archive export --from 2026-01-01 --to 2026-12-31 [--address a@b] [--out datei.zip]
 havora-archive legal-hold list|add|remove [adresse]
 havora-archive info                     Kennzahlen (JSON)
-havora logs archive-piler | archive-journal | archive-db | archive-index
+havora-archive retention-check          für havora module purge (Exit 1: Mails in der Frist)
+havora-archive purge-hook               für havora module purge (AD-Gruppen, Zustand)
+havora logs archive-piler | archive-journal | archive-index
 ```
 
 Export (Z3): ZIP mit `mails/<id>.eml` (wie archiviert), `index.csv` (Semikolon, UTF-8 mit BOM: Eingang, Absender, Empfänger samt Envelope, Betreff, Message-ID, Prüfsummen, Aufbewahrung), `SHA256SUMS`, `LIESMICH.txt`; Vorgabe-Ziel `/srv/hv/archive/export` (Dataset `archive/export`, 0600).
@@ -73,17 +82,19 @@ Units (System): `havora-archive-setup.service` (nach dem Entsperren, wartet auf 
 
 ## Datasets
 
-Die Dienste schreiben in `data/` unter der Wurzel des Datasets: `havora apply` setzt die Wurzel auf `hv-archive` 0750, MariaDB, Manticore und piler laufen im Container unter anderen UIDs.
+Die Dienste schreiben in `data/` unter der Wurzel des Datasets: `havora apply` setzt die Wurzel auf `hv-archive` 0750, Manticore und piler laufen im Container unter anderen UIDs.
 
 | Dataset | Inhalt | recordsize |
 |---|---|---|
 | `archive` | Home: `conf/` (gerendert, 0600), `etc/` (**piler.key**, piler.pem), `tls/` (CA des DC), `state/` (Brücke, Spool), `spool/`, `error/` von piler | Vorgabe |
 | `archive/store` | Mails und Anhänge (eine Datei je Mail) | Vorgabe |
-| `archive/db` | MariaDB | 16K |
 | `archive/index` | Manticore | 16K |
-| `archive/export` | Exporte, Integritätsprüfung | 1M |
+| `archive/export` | Exporte, Integritätsprüfung (ohne regelmäßige Snapshots: abgeleitete Daten) | 1M |
+| `mariadb/data` (havora-mariadb) | Datenbank piler mit den übrigen MariaDB-Datenbanken | 16K |
 
-Replikation per zsync wie alle Datasets unter `rpool/hv`, Ziel ohne Löschrecht (ADR 0028).
+**Snapshots und Replikation:** `havora snapshot auto` nimmt alle Datasets unter `<pool>/hv` atomar in einem Snapshot auf; Store (`archive/store`) und Datenbank (`mariadb/data`) desselben Zeitpunkts passen also zusammen. bashclub-zsync repliziert sie mit gleichem Snapshotnamen auf ein Ziel ohne Löschrecht vom Server aus. **Aufbewahrung (Entscheidung 2026-11-05, F5):** mindestens **12 monatliche** Snapshots für `archive*` (und `mariadb*`), lokal (Vorgabe `storage.snapshots.monthly: 12`; `havora validate` warnt, wenn es für das Archiv weniger sind) und auf dem Replikationsziel (zentrale Konfiguration von bashclub-zsync beim Betreiber, nicht auf dem Kundenserver). So bleibt eine Manipulation, die die wöchentliche Prüfung findet, aus Snapshots zurückholbar.
+
+**Wiederherstellung aus einem Snapshot:** Archiv-Pod und MariaDB stoppen (`systemctl --user -M hv-archive@ stop havora-archive-pod.service`, `systemctl --user -M hv-mariadb@ stop havora-mariadb.service`), dann `archive`, `archive/store`, `archive/index` und `mariadb/data` auf **denselben Snapshotnamen** zurücksetzen: `zfs rollback` auf den jüngsten Snapshot; ältere Stände nicht mit `rollback -r` (löscht alle jüngeren Snapshots), sondern über das Replikat bzw. `zfs clone`. Danach `havora apply` und `havora-archive verify`. **Achtung:** `mariadb/data` enthält alle Datenbanken des gemeinsamen MariaDB; nutzt ein weiteres Modul MariaDB, betrifft der Rollback auch dessen Daten (dann besser die Datenbank piler aus einem Klon per Dump zurückholen). Im E2E geprüft (`tests/vm/run-e2e.sh`, Schritt `restore`).
 
 ## Bauen und testen
 
@@ -102,8 +113,8 @@ MAIL_SRC=../freehold-mail sh tests/vm/eingabe.sh <arbeitsbereich> <eingabe>   # 
 IMAGES=override sh tests/vm/run-e2e.sh <eingabe> [--keep]                     # auf pvebuild als root, VM 9287
 ```
 
-Minimalausstattung aus havora-testing (apt über den apt-Cache), havora-mail und havora-archive aus der Eingabe, Images vor der Veröffentlichung aus `registry.havora-it.de/archiv-e2e/…` (`tests/vm/images.sh`). Geprüft: Einrichtung, Mail eingehend/ausgehend/intern/Bcc im Archiv samt Envelope, Bytes unverändert, Nutzer/Prüfer über Caddy und Authelia, Ports, lokale Anmeldung, Löschen vor Ablauf (piler, WebUI, pilerpurge, Frist verkürzen), Integrität (ein Bit), Export, Spool, 451 ohne Brücke, Neustart.
+Minimalausstattung aus havora-testing (apt über den apt-Cache), havora-mail, havora-mariadb und havora-archive aus der Eingabe, Images vor der Veröffentlichung aus `registry.havora-it.de/archiv-e2e/…` (`tests/vm/images.sh`). Geprüft: Einrichtung, Mail eingehend/ausgehend/intern/Bcc im Archiv samt Envelope, Bytes unverändert, Nutzer/Prüfer über Caddy und Authelia, Ports, lokale Anmeldung, Löschen vor Ablauf (piler, WebUI, pilerpurge, Frist verkürzen), Integrität (ein Bit), Export, Spool, 451 ohne Brücke, Neustart.
 
 ## Lizenz
 
-AGPL-3.0-or-later (eigener Code). mailpiler GPL-3.0-only, MariaDB GPL-2.0, Manticore GPL-3.0-or-later (Images aus `freehold-images`).
+AGPL-3.0-or-later (eigener Code). mailpiler GPL-3.0-only, Manticore GPL-3.0-or-later (Images aus `freehold-images`); MariaDB (GPL-2.0) kommt aus havora-mariadb.

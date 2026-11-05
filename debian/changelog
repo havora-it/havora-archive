@@ -1,3 +1,30 @@
+havora-archive (0.3.0) unstable; urgency=medium
+
+  * Basismodul (tier: base, Entscheidung Thorsten 2026-11-05, F1): aktiv,
+    sobald installiert; es kommt mit havora-mail über dessen requires,
+    nicht über ein Depends im Paket havora-mail.
+  * Datenbank im gemeinsamen MariaDB (havora-mariadb, ADR 0030):
+    databases: [{name: piler, engine: mariadb}], requires mariadb; eigener
+    MariaDB-Container, Dataset archive/db und Secrets archive_db,
+    archive_db_root entfallen. piler erreicht MariaDB im Pod unter
+    169.254.1.3. havora-archive setup legt die Trigger als Eigentümer an
+    (/etc/havora/archive-db.env, nur root; Passwort per Umgebung an den
+    Client im Container). Laufzeitkonto ohne DROP/TRIGGER (F2) als
+    vorbereiteter Platzhalter: Die Templates nehmen runtime_user, sobald
+    havora-core es liefert.
+  * Modulvertrag havora-core 0.50: retention (havora module purge
+    verweigert, solange Mails in der Frist liegen oder Legal Hold besteht;
+    havora-archive retention-check), hooks.purge (AD-Gruppen,
+    /var/lib/havora-archive; havora-archive purge-hook), Secret
+    archive_journal mit rotate: restart. piler.key wird nie rotiert.
+  * Snapshots (F5): Hinweis in validate, wenn das Archiv weniger als 12
+    monatliche Snapshots hat; archive/export ohne regelmäßige Snapshots.
+  * Speichergrenzen: piler 512M/768M, Manticore 384M/768M, Brücke
+    128M/256M.
+  * Wortlaut: unterstützt die GoBD technisch, keine Konformitätszusage.
+
+ -- Thorsten Spille <thorsten.spille@gmail.com>  Thu, 05 Nov 2026 14:00:00 +0100
+
 havora-archive (0.2.0) unstable; urgency=medium
 
   * Journal-Brücke per Socket-Aktivierung (ADR 0028, Entscheidung A2):

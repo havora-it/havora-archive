@@ -1,11 +1,11 @@
-.TH HAVORA-ARCHIVE 8 "2026-11-01" "havora-archive 0.1.0" "Havora Workspace"
+.TH HAVORA-ARCHIVE 8 "2026-11-05" "havora-archive 0.3.0" "Havora Workspace"
 .SH NAME
 havora-archive \- Betrieb des Mailarchivs (mailpiler) auf Havora-Servern
 .SH SYNOPSIS
 .B havora-archive
 .RB { setup " [" --timeout
 .IR sekunden ]
-.RB | verify | info }
+.RB | verify | info | retention-check | purge-hook }
 .br
 .B havora-archive export --from
 .I JJJJ-MM-TT
@@ -26,7 +26,8 @@ betreibt mailpiler (Community Edition) rootless im Pod
 .B havora-archive
 des Dienstnutzers
 .BR hv-archive :
-piler, MariaDB, Manticore und die Journal-Brücke. Stalwart (havora-mail)
+piler, Manticore und die Journal-Brücke; die Datenbank piler liegt im
+gemeinsamen MariaDB (havora-mariadb). Stalwart (havora-mail)
 gibt jede angenommene Mail über den Milter 127.0.0.1:7358 (Socket-Aktivierung,
 havora-archive-journal.socket) samt Envelope an
 das Archiv (ADR 0028). Der Befehl läuft nur als root.
@@ -37,8 +38,8 @@ Kopiert die CA des DC (LDAPS) nach /srv/hv/archive/tls, legt die AD-Gruppen
 der Prüfer und der Verwaltung an (archive.auditor_group, archive.admin_group)
 und richtet in der Datenbank den Schutz ein: Trigger für die Aufbewahrung bis
 zum Ende des Kalenderjahres plus archive.retention_years, kein Löschen vor
-Ablauf, unveränderbare Metadaten; dem Datenbankkonto von piler fehlen DROP
-und TRIGGER; lokale Konten des WebUI werden gesperrt, Löschen nach Ablauf
+Ablauf, unveränderbare Metadaten (als Eigentümer der Datenbank,
+/etc/havora/archive-db.env); lokale Konten des WebUI werden gesperrt, Löschen nach Ablauf
 wie archive.purge_expired. Wartet bis
 .I --timeout
 Sekunden auf das Schema. Läuft als havora-archive-setup.service und alle 10 Minuten; fehlt noch etwas (erstes apply), endet es ohne Fehler und meldet „ausstehend“ (\-\-strict: Exit 1).
@@ -61,14 +62,28 @@ Adressen, deren Mails auch nach Ablauf der Frist nicht gelöscht werden.
 .TP
 .B info
 Kennzahlen als JSON (Anzahl, letzte Mail, Trigger, Legal Hold).
+.TP
+.B retention-check
+Für havora module purge (module.yaml: retention): Exit 1 mit Begründung,
+solange archivierte Mails in der Frist liegen oder ein Legal Hold besteht.
+Ist die Datenbank nicht erreichbar, gilt ein nicht leerer Store als
+aufzubewahren.
+.TP
+.B purge-hook
+Für havora module purge (hooks.purge): entfernt die AD-Gruppen der Rollen
+und /var/lib/havora-archive; Datasets, Nutzer und Secrets löscht havora.
 .SH DATEIEN
 .TP
 /etc/havora/archive.json
 Einstellungen aus der Antwortdatei (havora apply).
 .TP
+/etc/havora/archive-db.env
+Eigentümer der Datenbank piler (nur root, 0600) für setup.
+.TP
 /srv/hv/archive/etc/piler.key
 Schlüssel der archivierten Mails. Ohne ihn ist das Archiv nicht lesbar; er
-liegt im Dataset archive und wird mit ihm repliziert.
+liegt im Dataset archive und wird mit ihm repliziert. Kein havora-Secret,
+wird nie rotiert (havora secret rotate kennt ihn nicht).
 .TP
 /srv/hv/archive/state/journal.json, spool/
 Zähler und Spool der Journal-Brücke.
