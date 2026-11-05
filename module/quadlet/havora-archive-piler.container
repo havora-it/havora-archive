@@ -6,10 +6,13 @@
 # container/piler-start aus dem Modul statt /start.sh des Images.
 [Unit]
 Description=Havora: Mailarchiv (mailpiler)
-# Die Datenbank (havora-mariadb) läuft bei einem anderen Dienstnutzer:
-# container/piler-start wartet auf sie
+# Schema und Trigger vorher mit dem Eigentümer der Datenbank
+# (havora-archive-schema, Einmal-Container); mailpiler selbst nur mit dem
+# Laufzeitkonto. Die Datenbank (havora-mariadb) läuft bei einem anderen
+# Dienstnutzer: havora-archive-schema wartet auf sie
+Requires=havora-archive-schema.service
 Wants=havora-archive-index.service
-After=havora-archive-index.service
+After=havora-archive-schema.service havora-archive-index.service
 ConditionPathIsMountPoint=%h/store
 
 [Container]

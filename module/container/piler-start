@@ -7,8 +7,8 @@
 # /havora/conf (nur lesen), dieses Skript kopiert sie mit den Rechten, die
 # die Dienste im Container brauchen, nach /etc/piler. Schlüssel (piler.key)
 # und Zertifikat entstehen einmal und bleiben in /etc/piler (Dataset
-# archive, repliziert). Danach Datenbank-Schema (nur beim ersten Start),
-# cron, php-fpm, nginx, rsyslog (ins Journal) und piler.
+# archive, repliziert). Danach Warten auf das Schema (legt
+# havora-archive-schema an), cron, php-fpm, nginx, rsyslog (ins Journal) und piler.
 set -euo pipefail
 
 conf=/havora/conf
@@ -69,18 +69,19 @@ $WorkDirectory /var/spool/rsyslog
 R
 rm -f /etc/rsyslog.d/50-default.conf
 
-# havora-mariadb läuft beim Dienstnutzer hv-mariadb (keine Abhängigkeit
-# per systemd möglich); apply startet es vorher (requires: mariadb)
-for _ in $(seq 120); do
-	if mysql --defaults-file=/etc/piler/.my.cnf "$MYSQL_DATABASE" -e 'SELECT 1' >/dev/null 2>&1; then
+# Schema und Trigger legt havora-archive-schema vorher mit dem Eigentümer
+# der Datenbank an (Requires=); mailpiler arbeitet nur mit dem
+# Laufzeitkonto (ohne CREATE, DROP, ALTER, TRIGGER) und wartet hier nur
+for _ in $(seq 60); do
+	if mysql --defaults-file=/etc/piler/.my.cnf -N -B "$MYSQL_DATABASE" -e 'SHOW TABLES' 2>/dev/null | grep -qx metadata; then
 		break
 	fi
 	sleep 2
 done
-if ! mysql --defaults-file=/etc/piler/.my.cnf -N -B "$MYSQL_DATABASE" -e 'SHOW TABLES' | grep -qx metadata; then
-	log "lege das Schema an (erster Start)"
-	mysql --defaults-file=/etc/piler/.my.cnf "$MYSQL_DATABASE" </usr/share/piler/db-mysql.sql
-fi
+mysql --defaults-file=/etc/piler/.my.cnf -N -B "$MYSQL_DATABASE" -e 'SHOW TABLES' | grep -qx metadata || {
+	echo "havora-archive: Datenbank $MYSQL_DATABASE ohne Schema (havora-archive-schema gelaufen?)" >&2
+	exit 1
+}
 
 rm -f /var/piler/run/*pid
 rsyslogd -n &

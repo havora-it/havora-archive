@@ -44,8 +44,8 @@ $config['DB_DRIVER'] = 'mysql';
 // (Port 3306, Vorgabe von PDO)
 $config['DB_HOSTNAME'] = '169.254.1.3';
 $config['DB_DATABASE'] = '{{ db.name }}';
-$config['DB_USERNAME'] = '{{ db.get('runtime_user') or db.user }}';
-$config['DB_PASSWORD'] = '{{ db.get('runtime_password') or db.password }}';
+$config['DB_USERNAME'] = '{{ db.runtime_user }}';
+$config['DB_PASSWORD'] = '{{ db.runtime_password }}';
 $config['SPHINX_HOSTNAME'] = '127.0.0.1:9306';
 $config['SPHINX_HOSTNAME_READONLY'] = '127.0.0.1:9307';
 $config['RT'] = 1;

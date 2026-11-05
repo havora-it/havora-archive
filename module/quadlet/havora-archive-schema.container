@@ -1,0 +1,30 @@
+# Schema der Datenbank piler im gemeinsamen MariaDB (havora-mariadb), vor
+# jedem Start von mailpiler: Schema von mailpiler beim ersten Start,
+# Schemaänderungen neuer Versionen (container/schema.d), Trigger der
+# Aufbewahrung. Mit dem Eigentümer der Datenbank; dessen Passwort steht nur
+# in schema/schema.env, das der Container von piler nicht einhängt.
+# mailpiler selbst arbeitet mit dem Laufzeitkonto (ohne DROP, ALTER,
+# TRIGGER, CREATE). Ohne RemainAfterExit: havora-archive-piler zieht den
+# Lauf bei jedem Start erneut an (Requires=).
+[Unit]
+Description=Havora: Schema und Trigger des Mailarchivs
+Before=havora-archive-piler.service
+
+[Container]
+Image=registry.havora-it.de/havora-archive/piler:1.4
+ContainerName=havora-archive-schema
+# Im Pod: 169.254.1.3 ist 127.0.0.1 des Hosts (MariaDB 3306)
+Pod=havora-archive.pod
+LogDriver=journald
+LogOpt=tag=archive-schema
+EnvironmentFile=%h/schema/schema.env
+Volume=/usr/share/havora/modules/archive/container:/havora/bin:ro
+Entrypoint=/havora/bin/schema
+DropCapability=all
+NoNewPrivileges=true
+
+[Service]
+Type=oneshot
+TimeoutStartSec=900
+MemoryHigh=128M
+MemoryMax=256M
