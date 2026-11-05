@@ -170,7 +170,7 @@ check "Integrität: geändertes Bit erkannt, danach wieder OK" ae tamper
 check "Export für die Betriebsprüfung (Z3)" ae export
 check "purge verweigert (Aufbewahrungspflicht, retention.check)" ae retention
 check "Legal Hold: anlegen und anzeigen" sut "havora-archive legal-hold add e2e-bert@$domain && havora-archive legal-hold list | grep -qx e2e-bert@$domain"
-check "Frist 11 Jahre: apply, Schema-Container erneuert Trigger, Frist der Mails angehoben" sut "sed -i 's/^  retention_years: 10\$/  retention_years: 11/' /root/havora.yaml && havora apply >/tmp/apply-frist.txt 2>&1 && python3 /root/archive-e2e.py retention-change 11 && havora apply -n | grep -qx 'Keine Änderungen.'"
+check "Frist 11 Jahre: apply, Schema-Container erneuert Trigger, Frist der Mails angehoben" sut "sed -i 's/^  retention_years: 10\$/  retention_years: 11/' /var/lib/havora/havora.yaml && havora apply >/tmp/apply-frist.txt 2>&1 && python3 /root/archive-e2e.py retention-change 11 && havora apply -n | grep -qx 'Keine Änderungen.'"
 
 echo "== Ausfälle"
 check "piler gestoppt: Spool, WARN, Nachlieferung" ae spool
