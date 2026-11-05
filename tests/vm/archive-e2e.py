@@ -89,10 +89,13 @@ def db_run(query, user, password):
                           env=dict(os.environ, MYSQL_PWD=password))
 
 
+SCHEMA_ENV = "/srv/hv/archive/schema/schema.env"
+
+
 def sql(query):
-    """Als Eigentümer der Datenbank (wie havora-archive setup), tab-getrennt."""
-    owner = env_file("/etc/havora/archive-db.env")
-    done = db_run(query, owner["ARCHIVE_DB_USER"], owner["ARCHIVE_DB_PASSWORD"])
+    """Als Eigentümer der Datenbank (wie havora-archive-schema), tab-getrennt."""
+    owner = env_file(SCHEMA_ENV)
+    done = db_run(query, owner["MYSQL_USER"], owner["MYSQL_PASSWORD"])
     if done.returncode != 0:
         fail(f"SQL: {done.stderr.strip()[-300:]}")
     return [line.split("\t") for line in done.stdout.splitlines() if line]
@@ -106,7 +109,7 @@ def piler_account():
 
 def runtime_account():
     """True, wenn mailpiler ein eigenes Laufzeitkonto hat (F2, havora-core 0.51.0)."""
-    return piler_account()[0] != env_file("/etc/havora/archive-db.env")["ARCHIVE_DB_USER"]
+    return piler_account()[0] != env_file(SCHEMA_ENV)["MYSQL_USER"]
 
 
 def sql_as_piler(query):
@@ -425,14 +428,13 @@ def step_delete_denied():
               (f"UPDATE metadata SET deleted = 1 WHERE id = {mid};", "deleted=1"),
               (f"DELETE FROM rcpt WHERE id = {mid};", "DELETE rcpt"),
               (f"UPDATE metadata SET digest = 'x' WHERE id = {mid};", "Prüfsumme ändern")]
-    if runtime_account():
-        checks += [("DROP TRIGGER havora_retention_delete;", "Trigger entfernen"),
-                   ("DROP TABLE metadata;", "Tabelle löschen")]
-    else:
-        # PLATZHALTER F2: Ohne Laufzeitkonto arbeitet mailpiler als Eigentümer
-        # der Datenbank (GRANT ALL in havora-mariadb) und könnte Trigger und
-        # Tabellen löschen; das hier zu probieren, zerstörte das Archiv
-        print("OK HINWEIS F2: kein Laufzeitkonto, DROP TRIGGER/TABLE als Eigentümer möglich (nicht geprüft)")
+    if not runtime_account():
+        fail("mailpiler arbeitet als Eigentümer der Datenbank, nicht mit dem Laufzeitkonto")
+    checks += [("DROP TRIGGER havora_retention_delete;", "Trigger entfernen"),
+               ("DROP TABLE metadata;", "Tabelle löschen"),
+               ("TRUNCATE TABLE rcpt;", "Tabelle leeren"),
+               ("ALTER TABLE metadata DROP COLUMN digest;", "Tabelle ändern"),
+               ("CREATE TRIGGER havora_x BEFORE DELETE ON metadata FOR EACH ROW SET @x = 1;", "Trigger anlegen")]
     for query, what in checks:
         done = sql_as_piler(query + "\n")
         if done.returncode == 0:
@@ -452,12 +454,68 @@ def step_delete_denied():
                            "/usr/libexec/piler/pilerpurge.py"], capture_output=True, text=True, cwd="/")
     after = int(sql("SELECT COUNT(*) FROM metadata WHERE deleted = 0;\n")[0][0])
     subprocess.run(["havora-archive", "setup", "--timeout", "60"], capture_output=True)
+    if re.search(r"command denied|Access denied", done.stdout + done.stderr):
+        fail(f"pilerpurge: Rechte des Laufzeitkontos reichen nicht: {(done.stdout + done.stderr)[-300:]}")
     if after != before:
         fail(f"pilerpurge hat gelöscht: {before} → {after} ({done.stdout[-200:]} {done.stderr[-200:]})")
     print(f"OK pilerpurge (Löschen nach Ablauf an) löscht nichts vor Ablauf ({after} Mails), setup stellt aus")
     status = subprocess.run(["/usr/share/havora/modules/archive/bin/status"], capture_output=True, text=True).stdout
     if not re.search(r'^0 "Archiv Aufbewahrung"', status, re.M):
         fail(f"Archiv Aufbewahrung nicht OK: {status}")
+
+
+def in_piler(script, user="piler"):
+    uid = subprocess.run(["id", "-u", "hv-archive"], capture_output=True, text=True, check=True).stdout.strip()
+    return subprocess.run(["runuser", "-u", "hv-archive", "--", "env", f"XDG_RUNTIME_DIR=/run/user/{uid}",
+                           f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus", "podman", "exec",
+                           "havora-archive-piler", "su", "-s", "/bin/sh", user, "-c", script],
+                          capture_output=True, text=True, cwd="/", timeout=900)
+
+
+def step_runtime_rights():
+    """Laufzeitkonto: Rechte wie in havora-mariadb, und sie reichen für Statistik, Indexer und Purge-Lauf."""
+    done = sql_as_piler("SHOW GRANTS;\n")
+    grants = done.stdout
+    if done.returncode != 0 or "`piler`.*" not in grants:
+        fail(f"SHOW GRANTS: {done.stdout[-300:]} {done.stderr[-300:]}")
+    for forbidden in ("ALL PRIVILEGES", " DROP", " ALTER", " TRIGGER", "CREATE,", " INDEX"):
+        if forbidden in grants.split("`piler`.*")[0].split("\n")[-1]:
+            fail(f"Laufzeitkonto hat {forbidden.strip()}: {grants}")
+    line = [g for g in grants.splitlines() if "`piler`.*" in g][0]
+    print(f"OK Laufzeitkonto {piler_account()[0]}: {line.split(' TO ')[0]}")
+    jobs = [("Statistik (generate_stats.php)", "php /usr/libexec/piler/generate_stats.php --webui /var/piler/www",
+             "piler"),
+            ("pilerstats", "pilerstats", "piler"),
+            ("Indexer (indexer.delta.sh)", "/usr/libexec/piler/indexer.delta.sh", "piler"),
+            ("Purge-Lauf (purge.sh)", "/usr/libexec/piler/purge.sh", "piler")]
+    for what, script, user in jobs:
+        if script.split()[0].startswith("/usr/libexec") and in_piler(f"test -x {script.split()[0]}").returncode:
+            print(f"OK {what}: nicht im Image, übersprungen")
+            continue
+        done = in_piler(script, user)
+        text = done.stdout + done.stderr
+        if re.search(r"command denied|Access denied|denied to user", text):
+            fail(f"{what}: Rechte des Laufzeitkontos reichen nicht: {text[-400:]}")
+        print(f"OK {what}: Exit {done.returncode}, keine Rechtefehler ({' '.join(text.split())[-120:]})")
+
+
+def step_retention_change(years):
+    """Neue Frist: havora-archive-schema erneuert die Trigger, Frist aller Mails angehoben."""
+    years = int(years)
+    data = json.loads(subprocess.run(["havora-archive", "info"], capture_output=True, text=True,
+                                     check=True).stdout)
+    if len(data["triggers"]) != 5:
+        fail(f"Trigger nach neuer Frist: {data['triggers']}")
+    mid = archived(state()["mails"]["intern"]["subject"])
+    (retained,) = sql(f"SELECT YEAR(FROM_UNIXTIME(retained)) FROM metadata WHERE id = {mid};\n")[0]
+    year = time.localtime().tm_year
+    if int(retained) != year + years + 1:
+        fail(f"Frist nach neuer Vorgabe bis {retained}, erwartet {year + years + 1}-01-01")
+    (body,) = sql("SELECT ACTION_STATEMENT FROM information_schema.TRIGGERS "
+                  "WHERE TRIGGER_NAME = 'havora_retention_insert';\n")[0]
+    if f"+ {years} + 1, 1)" not in body.replace("\\n", " "):
+        fail(f"Einfüge-Trigger ohne neue Frist: {body[:200]}")
+    print(f"OK Frist {years} Jahre: Trigger erneuert, Mails aufbewahrt bis {year + years}-12-31")
 
 
 def step_webui_delete_denied(user="e2e-anna"):
@@ -724,7 +782,8 @@ def main():
              "webui-delete": lambda: step_webui_delete_denied(*args), "tamper": step_tamper,
              "export": step_export, "spool": step_spool, "journal-down": step_journal_down,
              "journal-restart": step_journal_restart, "count": step_count,
-             "retention": step_retention, "snapshot": step_snapshot, "restore": step_restore}
+             "retention": step_retention, "runtime-rights": step_runtime_rights,
+             "retention-change": lambda: step_retention_change(*args), "snapshot": step_snapshot, "restore": step_restore}
     steps[sys.argv[1]]()
 
 

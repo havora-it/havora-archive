@@ -128,9 +128,10 @@ check "Idempotenz: apply -n leer" sut "havora apply -n | grep -qx 'Keine Änderu
 check "Archiv: Pod mit piler, Manticore, Journal-Brücke healthy" healthy_wait archive "index piler journal"
 check "MariaDB (havora-mariadb) healthy" healthy_wait mariadb "mariadb"
 check "Mail healthy" healthy mail "stalwart bulwark sso clamav"
-check "Datasets (index 16K, export 1M ohne Snapshots, kein archive/db), Konfiguration 0600, Quadlets ohne Secrets" sut "zfs get -H -o value recordsize rpool/hv/archive/index | grep -qx 16K && zfs get -H -o value recordsize rpool/hv/archive/export | grep -qx 1M && zfs get -H -o value com.sun:auto-snapshot rpool/hv/archive/export | grep -qx false && ! zfs list rpool/hv/archive/db >/dev/null 2>&1 && test \"\$(stat -c '%a %U' /srv/hv/archive/conf/piler.conf)\" = '600 hv-archive' && test \"\$(stat -c '%a %U' /etc/havora/archive-db.env)\" = '600 root' && ! grep -rqF \"\$(sed -n 's/^ARCHIVE_DB_PASSWORD=//p' /etc/havora/archive-db.env)\" /etc/containers/systemd/"
+check "Datasets (index 16K, export 1M ohne Snapshots, kein archive/db), Konfiguration 0600, Quadlets ohne Secrets" sut "zfs get -H -o value recordsize rpool/hv/archive/index | grep -qx 16K && zfs get -H -o value recordsize rpool/hv/archive/export | grep -qx 1M && zfs get -H -o value com.sun:auto-snapshot rpool/hv/archive/export | grep -qx false && ! zfs list rpool/hv/archive/db >/dev/null 2>&1 && test \"\$(stat -c '%a %U' /srv/hv/archive/conf/piler.conf)\" = '600 hv-archive' && test \"\$(stat -c '%a %U' /srv/hv/archive/schema/schema.env)\" = '600 hv-archive' && ! test -e /etc/havora/archive-db.env && ! grep -rqF \"\$(sed -n 's/^MYSQL_PASSWORD=//p' /srv/hv/archive/schema/schema.env)\" /etc/containers/systemd/ /srv/hv/archive/conf /srv/hv/archive/etc"
 check "Ports: 18090 und 7358 nur 127.0.0.1, piler-smtp nicht auf dem Host" sut "ss -Htln | awk '{print \$4}' >/tmp/ports.txt; test \"\$(grep -E ':(18090|7358)\$' /tmp/ports.txt | sort -u | tr '\\n' ' ')\" = '127.0.0.1:18090 127.0.0.1:7358 ' && ! grep -qE ':(25|12525)\$' /tmp/ports.txt"
-check "setup: CA des DC, AD-Gruppen, Trigger, lokale Konten gesperrt" sut "havora-archive setup --strict --timeout 1200 && havora-archive info | tee /dev/stderr | python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d[\"triggers\"]) == 5 and d[\"local_accounts_open\"] == 0 and not d[\"purge_enabled\"]' && samba-tool group show havora-archive-auditors >/dev/null && test -s /srv/hv/archive/tls/dc-ca.pem"
+check "Schema-Container: Schema und Trigger vor piler (Eigentümer), piler mit Laufzeitkonto" sut "test \"\$(systemctl --user -M hv-archive@ show -P Result havora-archive-schema.service)\" = success && test \"\$(systemctl --user -M hv-archive@ show -P ExecMainStartTimestampMonotonic havora-archive-schema.service)\" != 0 && grep -qx 'mysqluser=piler_runtime' /srv/hv/archive/conf/piler.conf"
+check "setup: CA des DC, AD-Gruppen (gekennzeichnet), Trigger, lokale Konten gesperrt" sut "havora-archive setup --strict --timeout 1200 && havora-archive info | tee /dev/stderr | python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d[\"triggers\"]) == 5 and d[\"local_accounts_open\"] == 0 and not d[\"purge_enabled\"]' && samba-tool group show havora-archive-auditors --attributes=adminDescription | grep -qx 'adminDescription: havora-archive' && test -s /srv/hv/archive/tls/dc-ca.pem"
 check "Stalwart: Journal-Milter 127.0.0.1:7358 eingetragen" sut "/usr/share/havora/modules/mail/bin/stalwart-config --env-file /srv/hv/mail/stalwart.env get MtaMilter | tee /dev/stderr | grep -q '\"port\": 7358'"
 check "Zertifikat *.$domain von der ACME-CA" pc zertifikat
 check "Wurzel der Test-CA im Host, certsync" sut "cp /root/e2e-acme-root.pem /usr/local/share/ca-certificates/e2e-acme.crt && update-ca-certificates >/dev/null && havora-mail certsync && systemctl --user -M hv-mail@ restart havora-mail-bulwark.service && systemctl --user -M hv-identity@ restart havora-identity-authelia.service"
@@ -164,10 +165,12 @@ check "127.0.0.1:18090/7358 nur für hv-proxy bzw. hv-mail (nftables)" ae ports
 echo "== Unveränderbarkeit und Aufbewahrung"
 check "Löschen vor Ablauf: piler, Frist verkürzen, pilerpurge" ae delete-denied
 check "Löschen im WebUI (Prüferin) wirkungslos" ae webui-delete e2e-anna
+check "Laufzeitkonto: Rechte, Statistik, pilerstats, Indexer, Purge-Lauf ohne Rechtefehler" ae runtime-rights
 check "Integrität: geändertes Bit erkannt, danach wieder OK" ae tamper
 check "Export für die Betriebsprüfung (Z3)" ae export
 check "purge verweigert (Aufbewahrungspflicht, retention.check)" ae retention
 check "Legal Hold: anlegen und anzeigen" sut "havora-archive legal-hold add e2e-bert@$domain && havora-archive legal-hold list | grep -qx e2e-bert@$domain"
+check "Frist 11 Jahre: apply, Schema-Container erneuert Trigger, Frist der Mails angehoben" sut "sed -i 's/^  retention_years: 10\$/  retention_years: 11/' /root/havora.yaml && havora apply >/tmp/apply-frist.txt 2>&1 && python3 /root/archive-e2e.py retention-change 11 && havora apply -n | grep -qx 'Keine Änderungen.'"
 
 echo "== Ausfälle"
 check "piler gestoppt: Spool, WARN, Nachlieferung" ae spool

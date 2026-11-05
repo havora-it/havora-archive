@@ -35,6 +35,8 @@ RULES = ("Notify=healthy", "HealthOnFailure=kill", "Restart=on-failure", "Restar
          "MemoryMax=", "HealthCmd=")
 CONTAINERS = ["havora-archive-index.container", "havora-archive-piler.container",
               "havora-archive-journal.container"]
+# Einmal-Container (Type=oneshot) ohne Healthcheck-Pflicht: Schema und Trigger vor piler
+ONESHOT = "havora-archive-schema.container"
 
 
 def env(directory, config):
@@ -49,18 +51,16 @@ def env(directory, config):
 
     e = jinja2.Environment(loader=jinja2.FileSystemLoader(str(directory)), undefined=jinja2.StrictUndefined,
                            keep_trailing_newline=True, autoescape=False)
-    def database(name, runtime=False):
+    def database(name):
         # wie havora-core: Eigentümer gleichnamig, Passwort db_<name>;
-        # runtime_* erst mit databases: runtime_account (havora-core 0.51.0, F2)
-        db = {"name": name, "user": name, "password": f"geheim-db_{name}", "engine": "mariadb",
-              "host": "127.0.0.1", "port": 3306}
-        if runtime:
-            db.update(runtime_user=f"{name}_runtime", runtime_password=f"geheim-db_{name}_runtime")
-        return db
+        # Laufzeitkonto <name>_runtime (databases: runtime_account, ab 0.51.0)
+        return {"name": name, "user": name, "password": f"geheim-db_{name}", "engine": "mariadb",
+                "host": "127.0.0.1", "port": 3306, "runtime_user": f"{name}_runtime",
+                "runtime_password": f"geheim-db_{name}_runtime"}
 
     e.globals.update(config=config, module=META, home="/srv/hv/archive", hostname=hostname,
                      secret=lambda name: f"geheim-{name}", ldap_account=ldap_account,
-                     database=lambda name: database(name, config.get("_runtime", False)))
+                     database=database)
     return e
 
 
@@ -101,7 +101,7 @@ def test_module_contract():
     assert META["user"] == "hv-archive"
     # nicht mail: havora-mail nennt archive in requires (sonst Zyklus)
     assert META["requires"] == ["host", "identity", "proxy", "mariadb"]
-    assert META["databases"] == [{"name": "piler", "engine": "mariadb"}]
+    assert META["databases"] == [{"name": "piler", "engine": "mariadb", "runtime_account": True}]
     assert META["retention"]["check"] == "bin/retention" and "147 AO" in META["retention"]["reason"]
     assert META["hooks"] == {"purge": "bin/purge"}
     for program in ("bin/retention", "bin/purge", "bin/status"):
@@ -116,8 +116,11 @@ def test_module_contract():
     assert META["healthchecks"] == [c.removesuffix(".container") for c in CONTAINERS]
     templates = MODULE / "templates"
     assert {e["template"] for e in META["files"]} == {p.name for p in templates.iterdir()}
-    assert [q["file"] for q in META["quadlets"]] == ["havora-archive.pod"] + CONTAINERS
-    assert {p.name for p in (MODULE / "quadlet").iterdir()} == {"havora-archive.pod", *CONTAINERS}
+    assert [q["file"] for q in META["quadlets"]] == ["havora-archive.pod", "havora-archive-index.container",
+                                                     "havora-archive-schema.container",
+                                                     "havora-archive-piler.container",
+                                                     "havora-archive-journal.container"]
+    assert {p.name for p in (MODULE / "quadlet").iterdir()} == {"havora-archive.pod", ONESHOT, *CONTAINERS}
     assert META["enable"] == ["havora-archive-setup.service", "havora-archive-setup.timer",
                               "havora-archive-verify.timer"]
     assert META["status_checks"] == [{"run": "bin/status"}]
@@ -151,15 +154,17 @@ def test_files_secrets_only_in_private_files():
     for name in ("piler.conf.j2", "config-site.php.j2", "piler.env.j2", "journal.env.j2"):
         assert files[name]["mode"] == "0600" and files[name]["owner"] == "hv-archive", name
         assert "geheim-" in render(name), name
-    # Eigentümer der Datenbank nur für root (setup), nie im Container
-    owner = files["db-owner.env.j2"]
-    assert owner["dest"] == "/etc/havora/archive-db.env" and owner["mode"] == "0600"
-    assert owner.get("owner", "root") == "root"
-    assert "ARCHIVE_DB_PASSWORD=geheim-db_piler" in render("db-owner.env.j2")
+    # Eigentümer der Datenbank nur für havora-archive-schema, in schema/ (nicht im Container von piler)
+    owner = files["schema.env.j2"]
+    assert owner["dest"] == "{{ home }}/schema/schema.env" and owner["mode"] == "0600"
+    assert owner["owner"] == "hv-archive" and owner["reload"] == ["havora-archive-piler.service"]
+    text = render("schema.env.j2")
+    assert "MYSQL_USER=piler\n" in text and "MYSQL_PASSWORD=geheim-db_piler\n" in text
+    assert "ARCHIVE_RETENTION_YEARS=10" in text and "runtime" not in text
     for name in ("piler-nginx.conf.j2", "ldap.conf.j2", "manticore.conf.j2", "archive.json.j2",
                  "proxy.caddy.j2", "archive.nft.j2"):
         assert "geheim-" not in render(name), name
-    for q in ["havora-archive.pod"] + CONTAINERS:
+    for q in ["havora-archive.pod", ONESHOT] + CONTAINERS:
         assert "geheim-" not in render(q, quadlet=True), "Quadlets sind für alle lesbar"
     assert files["proxy.caddy.j2"]["dest"] == "/etc/havora/proxy.d/archive.caddy"
     assert files["archive.nft.j2"]["dest"] == "/etc/havora/firewall.d/50-archive.nft"
@@ -197,7 +202,7 @@ def test_piler_conf_gobd():
     assert c["default_retention_days"] == "3650"
     # gemeinsames MariaDB auf dem Host (im Pod 169.254.1.3)
     assert c["mysqlhost"] == "169.254.1.3" and c["mysqlport"] == "3306" and c["mysqlsocket"] == ""
-    assert c["mysqluser"] == "piler" and c["mysqlpwd"] == "geheim-db_piler" and c["mysqldb"] == "piler"
+    assert c["mysqluser"] == "piler_runtime" and c["mysqlpwd"] == "geheim-db_piler_runtime" and c["mysqldb"] == "piler"
     assert c["max_message_size"] == "100000000" and c["rtindex"] == "1"
     assert c["hostid"].endswith(".invalid")
     assert piler_conf(configured(retention_years=6))["default_retention_days"] == "2190"
@@ -213,8 +218,8 @@ def test_config_site_sso_only():
               "LDAP_AUDITOR_MEMBER_DN": "'CN=havora-archive-auditors,CN=Users,DC=ad,DC=muster,DC=de'",
               "LDAP_ADMIN_MEMBER_DN": "'CN=havora-archive-admins,CN=Users,DC=ad,DC=muster,DC=de'",
               "SITE_URL": "'https://' . $config[SITE_NAME_CONST] . $config['PATH_PREFIX']",
-              "DB_HOSTNAME": "'169.254.1.3'", "DB_USERNAME": "'piler'",
-              "DB_PASSWORD": "'geheim-db_piler'", "LDAP_HELPER_PASSWORD": "'geheim-ldap_archive'"}
+              "DB_HOSTNAME": "'169.254.1.3'", "DB_USERNAME": "'piler_runtime'",
+              "DB_PASSWORD": "'geheim-db_piler_runtime'", "LDAP_HELPER_PASSWORD": "'geheim-ldap_archive'"}
     for key, value in expect.items():
         assert f"$config['{key}'] = {value};" in php, key
     assert "$config[SITE_NAME_CONST] = 'archive.muster.de';" in php
@@ -258,7 +263,7 @@ def test_firewall_restricts_local_ports():
 
 
 def test_env_files_format():
-    for name in ("db-owner.env.j2", "piler.env.j2", "journal.env.j2"):
+    for name in ("schema.env.j2", "piler.env.j2", "journal.env.j2"):
         for line in render(name).splitlines():
             if not line or line.startswith("#"):
                 continue
@@ -295,15 +300,40 @@ def test_notices():
     assert not condition(snap, {k: v for k, v in CONFIG.items() if k != "storage"})
 
 
-def test_runtime_account_when_core_provides_it():
-    """F2: Mit databases: runtime_account nutzt mailpiler das Laufzeitkonto, setup weiter den Eigentümer."""
-    config = copy.deepcopy(CONFIG)
-    config["_runtime"] = True
-    c = piler_conf(config)
+def test_runtime_account_only():
+    """F2: mailpiler (piler.conf, WebUI, .my.cnf) nur mit dem Laufzeitkonto, nie mit dem Eigentümer."""
+    c = piler_conf()
     assert c["mysqluser"] == "piler_runtime" and c["mysqlpwd"] == "geheim-db_piler_runtime"
-    assert "MYSQL_USER=piler_runtime" in render("piler.env.j2", config)
-    assert "$config['DB_USERNAME'] = 'piler_runtime';" in render("config-site.php.j2", config)
-    assert "ARCHIVE_DB_USER=piler\n" in render("db-owner.env.j2", config)
+    env = render("piler.env.j2")
+    assert "MYSQL_USER=piler_runtime\n" in env and "MYSQL_PASSWORD=geheim-db_piler_runtime\n" in env
+    site = render("config-site.php.j2")
+    assert "$config['DB_USERNAME'] = 'piler_runtime';" in site
+    for text in (env, site, render("piler.conf.j2")):
+        assert "geheim-db_piler\n" not in text and "geheim-db_piler'" not in text
+
+
+def test_schema_oneshot():
+    """Schema und Trigger per Einmal-Container vor piler, mit dem Eigentümer aus schema/."""
+    unit = ini(render(ONESHOT, quadlet=True))
+    assert unit["Service"]["Type"] == "oneshot" and "RemainAfterExit" not in unit["Service"]
+    assert unit["Unit"]["Before"] == "havora-archive-piler.service"
+    c = unit["Container"]
+    assert c["Pod"] == "havora-archive.pod" and c["EnvironmentFile"] == "%h/schema/schema.env"
+    assert c["Entrypoint"] == "/havora/bin/schema" and c["Image"].endswith("/havora-archive/piler:1.4")
+    assert c["DropCapability"] == "all" and c["NoNewPrivileges"] == "true"
+    assert "MemoryMax" in unit["Service"]
+    assert (MODULE / "container" / "schema").stat().st_mode & 0o111
+    piler = ini(render("havora-archive-piler.container", quadlet=True))
+    assert piler["Unit"]["Requires"] == "havora-archive-schema.service"
+    assert "havora-archive-schema.service" in piler["Unit"]["After"].split()
+    # schema/ (Passwort des Eigentümers) hängt piler nicht ein
+    volumes = re.findall(r"^Volume=([^:]+):", render("havora-archive-piler.container", quadlet=True), re.M)
+    assert volumes and not any(v.startswith("%h/schema") or v == "%h" for v in volumes)
+    for other in CONTAINERS:
+        assert "%h/schema" not in render(other, quadlet=True)
+    # piler-start legt kein Schema mehr an, es wartet nur
+    start = (MODULE / "container" / "piler-start").read_text()
+    assert "db-mysql.sql" not in start and "havora-archive-schema" in start
 
 
 def test_manticore_only_loopback():
