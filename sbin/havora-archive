@@ -1,8 +1,9 @@
 #!/usr/bin/python3 -I
 """havora-archive: Betrieb des Mailarchivs (havora-archive, ADR 0028), als root.
 
-  havora-archive setup              CA des DC, AD-Gruppen, Schutz der Datenbank
-                                    (Trigger der Aufbewahrung, lokale Konten)
+  havora-archive setup              CA des DC, AD-Gruppen, lokale Konten des
+                                    WebUI sperren (Schema und Trigger:
+                                    Einmal-Container havora-archive-schema)
   havora-archive verify             alle Mails entschlüsseln und gegen ihre
                                     SHA-256 prüfen (Integrität)
   havora-archive export --from JJJJ-MM-TT --to JJJJ-MM-TT [--address A] [--out DATEI]
@@ -13,11 +14,13 @@
   havora-archive info               Kennzahlen als JSON
   havora-archive retention-check    für havora module purge: Exit 1, solange
                                     Mails in der Frist liegen
-  havora-archive purge-hook         für havora module purge: AD-Gruppen und
-                                    Zustand entfernen
+  havora-archive purge-hook         für havora module purge: selbst angelegte
+                                    AD-Gruppen und Zustand entfernen
 
-Einstellungen: /etc/havora/archive.json (havora apply), Eigentümer der
-Datenbank piler im gemeinsamen MariaDB: /etc/havora/archive-db.env (0600).
+Einstellungen: /etc/havora/archive.json (havora apply). Datenbank piler im
+gemeinsamen MariaDB: mit dem Laufzeitkonto von mailpiler (.my.cnf im
+Container havora-archive-piler); nur info liest die Trigger als Eigentümer
+(/srv/hv/archive/schema/schema.env, 0600).
 Ergebnisse für havora status unter /var/lib/havora-archive/.
 """
 import argparse
@@ -37,7 +40,7 @@ import zipfile
 from pathlib import Path
 
 CONF = Path(os.environ.get("HAVORA_ARCHIVE_CONF", "/etc/havora/archive.json"))
-DB_CONF = Path(os.environ.get("HAVORA_ARCHIVE_DB_CONF", "/etc/havora/archive-db.env"))
+DB_CONF = Path(os.environ.get("HAVORA_ARCHIVE_DB_CONF", "/srv/hv/archive/schema/schema.env"))
 STATE = Path(os.environ.get("HAVORA_ARCHIVE_STATE", "/var/lib/havora-archive"))
 SAMBA_EXEC = os.environ.get("HAVORA_SAMBA_EXEC", "/usr/sbin/havora-samba-exec")
 USER = "hv-archive"
@@ -47,6 +50,9 @@ PILER = "havora-archive-piler"
 # Gemeinsames MariaDB (havora-mariadb): auf dem Host 127.0.0.1:3306, im Pod
 # von havora-archive 169.254.1.3 (pasta --map-host-loopback)
 DB_HOST, DB_PORT = "169.254.1.3", "3306"
+# Kennzeichen der AD-Gruppen, die setup selbst anlegt (adminDescription):
+# purge entfernt nur diese, vom Kunden angelegte bleiben
+GROUP_MARK = "havora-archive"
 ADDRESS = re.compile(r"^[^@\s'\"\\]+@[^@\s'\"\\]+$")
 
 
@@ -78,30 +84,37 @@ def podman(*args, input=None, check=True, timeout=600, env=None):
 
 
 def db_owner():
-    """Eigentümer der Datenbank piler (havora apply: /etc/havora/archive-db.env)."""
+    """Eigentümer der Datenbank piler (havora apply: schema/schema.env)."""
     values = {}
     for raw in DB_CONF.read_text().splitlines():
         key, sep, value = raw.strip().partition("=")
         if sep and not key.startswith("#"):
             values[key] = value
-    return values["ARCHIVE_DB_USER"], values["ARCHIVE_DB_PASSWORD"], values.get("ARCHIVE_DB_NAME", "piler")
+    return values["MYSQL_USER"], values["MYSQL_PASSWORD"], values.get("MYSQL_DATABASE", "piler")
 
 
-def sql(statements):
-    """SQL in der Datenbank piler als ihr Eigentümer, mit dem MariaDB-Client
-    im Container havora-archive-piler; Ausgabe tab-getrennt ohne Kopf. Das
-    Passwort geht über die Umgebung (podman exec -e MYSQL_PWD), nicht über
-    die Kommandozeile oder eine Datei im Container."""
-    user, password, name = db_owner()
-    done = podman("exec", "-i", "-e", "MYSQL_PWD", PILER, "mysql", "-h", DB_HOST, "-P", DB_PORT, "-u", user,
-                  "-N", "-B", name, input=statements.encode(), check=False, env={"MYSQL_PWD": password})
+def sql(statements, owner=False):
+    """SQL in der Datenbank piler mit dem MariaDB-Client im Container
+    havora-archive-piler; Ausgabe tab-getrennt ohne Kopf. Standard: das
+    Laufzeitkonto von mailpiler (/etc/piler/.my.cnf im Container). owner:
+    als Eigentümer (nur lesen, z. B. Trigger), Passwort über die Umgebung
+    (podman exec -e MYSQL_PWD), nicht über die Kommandozeile oder eine
+    Datei im Container."""
+    if owner:
+        user, password, name = db_owner()
+        done = podman("exec", "-i", "-e", "MYSQL_PWD", PILER, "mysql", "-h", DB_HOST, "-P", DB_PORT, "-u", user,
+                      "-N", "-B", name, input=statements.encode(), check=False, env={"MYSQL_PWD": password})
+    else:
+        done = podman("exec", "-i", PILER, "sh", "-c",
+                      'exec mysql --defaults-file=/etc/piler/.my.cnf -N -B "$MYSQL_DATABASE"',
+                      input=statements.encode(), check=False)
     if done.returncode != 0:
         raise Fail(f"SQL: {done.stderr.decode(errors='replace').strip()[-400:]}")
     return done.stdout.decode()
 
 
-def rows(statements):
-    return [line.split("\t") for line in sql(statements).splitlines() if line]
+def rows(statements, owner=False):
+    return [line.split("\t") for line in sql(statements, owner).splitlines() if line]
 
 
 def save(name, data):
@@ -127,79 +140,54 @@ def wait_for_schema(timeout):
 
 # --- setup ------------------------------------------------------------------
 
-def retention_sql(years):
-    """Trigger: Aufbewahrung bis Ende des Kalenderjahres + years (§ 147 Abs. 4
-    AO), kein Löschen vor Ablauf, Metadaten (Prüfsummen, Eingang) fest."""
-    floor = f"UNIX_TIMESTAMP(MAKEDATE(YEAR(FROM_UNIXTIME({{arrived}})) + {int(years)} + 1, 1))"
-    running = "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'havora: Aufbewahrungsfrist laeuft noch'"
-    return f"""
-DROP TRIGGER IF EXISTS havora_retention_insert;
-DROP TRIGGER IF EXISTS havora_retention_update;
-DROP TRIGGER IF EXISTS havora_retention_delete;
-DROP TRIGGER IF EXISTS havora_rcpt_delete;
-DROP TRIGGER IF EXISTS havora_attachment_delete;
-DELIMITER //
-CREATE TRIGGER havora_retention_insert BEFORE INSERT ON metadata FOR EACH ROW
-BEGIN
-  SET NEW.retained = GREATEST(NEW.retained, {floor.format(arrived='NEW.arrived')});
-END//
-CREATE TRIGGER havora_retention_update BEFORE UPDATE ON metadata FOR EACH ROW
-BEGIN
-  IF NEW.arrived <> OLD.arrived OR NEW.digest <> OLD.digest OR NEW.bodydigest <> OLD.bodydigest
-     OR NEW.piler_id <> OLD.piler_id OR NEW.message_id <> OLD.message_id THEN
-    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'havora: Metadaten archivierter Mails sind unveraenderbar';
-  END IF;
-  SET NEW.retained = GREATEST(NEW.retained, {floor.format(arrived='OLD.arrived')});
-  IF NEW.deleted <> 0 AND OLD.deleted = 0 AND NEW.retained > UNIX_TIMESTAMP() THEN
-    {running};
-  END IF;
-END//
-CREATE TRIGGER havora_retention_delete BEFORE DELETE ON metadata FOR EACH ROW
-BEGIN
-  IF OLD.retained > UNIX_TIMESTAMP() THEN
-    {running};
-  END IF;
-END//
-CREATE TRIGGER havora_rcpt_delete BEFORE DELETE ON rcpt FOR EACH ROW
-BEGIN
-  IF EXISTS (SELECT 1 FROM metadata WHERE id = OLD.id AND retained > UNIX_TIMESTAMP()) THEN
-    {running};
-  END IF;
-END//
-CREATE TRIGGER havora_attachment_delete BEFORE DELETE ON attachment FOR EACH ROW
-BEGIN
-  IF EXISTS (SELECT 1 FROM metadata WHERE piler_id = OLD.piler_id AND retained > UNIX_TIMESTAMP()) THEN
-    {running};
-  END IF;
-END//
-DELIMITER ;
-UPDATE metadata SET retained = GREATEST(retained, {floor.format(arrived='arrived')});
-"""
-
-
-# Rechte: havora-mariadb gibt dem Eigentümer piler alle Rechte auf die
-# Datenbank. Ein Laufzeitkonto ohne DROP/TRIGGER/ALTER (F2) kommt mit
-# havora-core 0.51.0 (databases: runtime_account); bis dahin schützen die
-# Trigger gegen das WebUI und die Anwendung, nicht gegen den Eigentümer.
-
 # Lokale Konten des WebUI (admin, auditor mit bekannten Vorgabe-Passwörtern):
 # Passwort unbrauchbar machen; Anmeldung nur per SSO
 LOCK_LOCAL = "UPDATE user SET password = '!havora-sso-only' WHERE password <> '!havora-sso-only';\n"
 
 
-def samba(*args, check=True):
-    return subprocess.run([SAMBA_EXEC, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+def samba(*args, check=True, input=None):
+    if input is None:
+        return subprocess.run([SAMBA_EXEC, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              check=check, timeout=120)
+    return subprocess.run([SAMBA_EXEC, *args], input=input, capture_output=True, text=True,
                           check=check, timeout=120)
 
 
+def group_attributes(group):
+    """Attribute einer AD-Gruppe (dn, adminDescription) bzw. None, wenn es
+    sie nicht gibt."""
+    done = samba("samba-tool", "group", "show", group, "--attributes=dn,adminDescription", check=False)
+    if done.returncode != 0:
+        return None
+    values = {}
+    # LDIF: lange Zeilen gehen mit führendem Leerzeichen weiter
+    for line in done.stdout.replace("\n ", "").splitlines():
+        key, sep, value = line.partition(": ")
+        if sep and key in ("dn", "adminDescription"):
+            values[key] = value.strip()
+    return values
+
+
 def ensure_groups(c):
+    """Rollen-Gruppen anlegen, wenn sie fehlen, und als von havora angelegt
+    kennzeichnen (adminDescription: havora-archive). Gibt es eine Gruppe
+    schon (z. B. vom Kunden angelegt), bleibt sie unverändert."""
     created = []
     for key, description in (("auditor_group", "Havora: Prüfer im Mailarchiv (sehen alle archivierten Mails)"),
                              ("admin_group", "Havora: Verwaltung des Mailarchivs (Einstellungen, keine Mails)")):
         group = c[key]
-        if samba("samba-tool", "group", "show", group, check=False).returncode != 0:
-            samba("samba-tool", "group", "add", group, "--description", description)
-            created.append(group)
+        if group_attributes(group) is not None:
+            continue
+        samba("samba-tool", "group", "add", group, "--description", description)
+        attrs = group_attributes(group) or {}
+        ldif = (f"dn: {attrs.get('dn', '')}\nchangetype: modify\nreplace: adminDescription\n"
+                f"adminDescription: {GROUP_MARK}\n")
+        mark = samba("ldbmodify", "-H", "/var/lib/samba/private/sam.ldb", input=ldif, check=False)
+        if not attrs.get("dn") or mark.returncode != 0:
+            # ohne Kennzeichen entfernte purge sie nie: lieber neu versuchen
+            samba("samba-tool", "group", "delete", group, check=False)
+            raise Fail(f"AD-Gruppe {group} nicht gekennzeichnet: {mark.stderr.strip()[-200:]}")
+        created.append(group)
     return created
 
 
@@ -237,28 +225,21 @@ def cmd_setup(args):
         created = ensure_groups(c)
         if created:
             result["steps"].append("AD-Gruppen angelegt: " + ", ".join(created))
+        # Schema und Trigger legt der Einmal-Container havora-archive-schema
+        # vor jedem Start von piler an (Eigentümer der Datenbank); hier nur
+        # Daten, mit dem Laufzeitkonto
         wait_for_schema(args.timeout)
-        triggers = {r[0] for r in rows("SELECT TRIGGER_NAME FROM information_schema.TRIGGERS "
-                                       "WHERE TRIGGER_SCHEMA = 'piler' AND TRIGGER_NAME LIKE 'havora_%';")}
-        statements = LOCK_LOCAL + (
-            f"UPDATE `option` SET `value` = '{1 if c['purge_expired'] else 0}' WHERE `key` = 'enable_purge';\n")
-        # Trigger (und die Frist aller Mails) nur neu, wenn sie fehlen oder sich die Frist geändert hat:
-        # das UPDATE über alle Mails kostet bei großen Archiven Zeit
-        if len(triggers) < 5 or previous.get("retention_years") != c["retention_years"]:
-            statements = retention_sql(c["retention_years"]) + statements
-            result["steps"].append(f"Aufbewahrung {c['retention_years']} Jahre ab Jahresende (Trigger)")
-        sql(statements)
+        sql(LOCK_LOCAL + f"UPDATE `option` SET `value` = '{1 if c['purge_expired'] else 0}' "
+            "WHERE `key` = 'enable_purge';\n")
         result["steps"].append("Lokale Konten gesperrt, Löschen nach Ablauf "
                                + ("an" if c["purge_expired"] else "aus"))
     except (Fail, subprocess.SubprocessError, OSError) as e:
         result["pending"] = str(e)
         # seit wann ununterbrochen ausstehend (Status warnt erst nach 30 min)
         result["pending_since"] = previous.get("pending_since") if previous.get("pending") else time.time()
-        result["retention_years"] = previous.get("retention_years")
         save("setup.json", result)
         log(f"noch nicht vollständig eingerichtet, später erneut: {e}")
         return 1 if args.strict else 0
-    result["retention_years"] = c["retention_years"]
     result["purge_expired"] = c["purge_expired"]
     save("setup.json", result)
     for step in result["steps"]:
@@ -430,9 +411,11 @@ def cmd_retention_check(args):
 
 
 def cmd_purge_hook(args):
-    """hooks.purge: AD-Gruppen der Rollen entfernen (legt setup an),
-    Zustand unter /var/lib/havora-archive löschen. Fehler beim DC brechen
-    purge nicht ab (Hinweis), die Gruppen lassen sich von Hand löschen."""
+    """hooks.purge: AD-Gruppen der Rollen entfernen, aber nur die, die setup
+    selbst angelegt hat (adminDescription havora-archive); vom Kunden
+    angelegte bleiben (Hinweis). Zustand unter /var/lib/havora-archive
+    löschen. Fehler beim DC brechen purge nicht ab (Hinweis), die Gruppen
+    lassen sich von Hand löschen."""
     try:
         c = conf()
     except (OSError, ValueError):
@@ -442,9 +425,15 @@ def cmd_purge_hook(args):
         if not group:
             continue
         try:
-            if samba("samba-tool", "group", "show", group, check=False).returncode == 0:
+            attrs = group_attributes(group)
+            if attrs is None:
+                continue
+            if attrs.get("adminDescription") == GROUP_MARK:
                 samba("samba-tool", "group", "delete", group)
                 log(f"AD-Gruppe {group} entfernt")
+            else:
+                log(f"HINWEIS: AD-Gruppe {group} nicht von havora angelegt, bleibt bestehen; "
+                    "bei Bedarf von Hand löschen")
         except (subprocess.SubprocessError, OSError) as e:
             log(f"HINWEIS: AD-Gruppe {group} nicht entfernt ({e}); bei Bedarf von Hand löschen")
     if STATE.is_dir():
@@ -460,9 +449,11 @@ def info():
     (total, last, oldest, minimum, expired) = rows(
         "SELECT COUNT(*), IFNULL(MAX(arrived), 0), IFNULL(MIN(arrived), 0), IFNULL(MIN(retained), 0), "
         "IFNULL(SUM(retained < UNIX_TIMESTAMP()), 0) FROM metadata WHERE deleted = 0;")[0]
+    # Trigger als Eigentümer: Ob information_schema.TRIGGERS sie einem Konto
+    # ohne TRIGGER-Recht zeigt, hängt von der MariaDB-Version ab (11.8: ja)
     triggers = sorted(r[0] for r in rows(
-        "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = 'piler' "
-        "AND TRIGGER_NAME LIKE 'havora_%';"))
+        "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() "
+        "AND TRIGGER_NAME LIKE 'havora\\_%';", owner=True))
     (purge,) = rows("SELECT IFNULL((SELECT `value` FROM `option` WHERE `key` = 'enable_purge'), '0');")[0]
     holds = int(rows("SELECT COUNT(*) FROM legal_hold;")[0][0])
     (local_open,) = rows("SELECT COUNT(*) FROM user WHERE password <> '!havora-sso-only';")[0]
@@ -482,7 +473,7 @@ def cmd_info(args):
 def main(argv=None):
     p = argparse.ArgumentParser(prog="havora-archive", description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("setup", help="CA des DC, AD-Gruppen, Schutz der Datenbank")
+    s = sub.add_parser("setup", help="CA des DC, AD-Gruppen, lokale Konten sperren")
     s.add_argument("--timeout", type=int, default=60, help="Warten auf die Datenbank (Sekunden)")
     s.add_argument("--strict", action="store_true", help="Exit 1, wenn noch etwas fehlt")
     sub.add_parser("verify", help="Integrität aller Mails prüfen")
