@@ -8,7 +8,8 @@ customer:
   name: E2E Archiv
   contact_email: it@example.org
   legal: {company: E2E Test, representative: Test, street: Weg 1, postal_code: "12345", city: Testheim, email: it@example.org}
-domain: {primary: e2e.example.org}
+# Sichtbarer Name des Archivs archiv.<domain> (Schlüssel bleibt archive)
+domain: {primary: e2e.example.org, hostnames: {archive: archiv}}
 dns: {mode: delegated, provider: rfc2136, credentials: "secret:e2e_tsig"}
 server: {provider: generic, ptr: {managed: false}}
 storage:
@@ -51,7 +52,7 @@ proxy:
     rfc2136: {server: "127.0.1.53:53", key_name: havora}
     ca_root: |
 __PEBBLE_TLS__
-modules: {optional: [archive]}
+# archive ist Basismodul (kommt mit dem Paket), mariadb ebenso
 antivirus: {enabled: true}
 mail:
   log_level: info

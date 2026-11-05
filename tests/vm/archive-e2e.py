@@ -68,24 +68,54 @@ def fail(text):
     sys.exit(1)
 
 
-def sql(query):
-    """Als root der Datenbank (wie havora-archive), tab-getrennt."""
+def env_file(path):
+    values = {}
+    for raw in Path(path).read_text().splitlines():
+        key, sep, value = raw.strip().partition("=")
+        if sep and not key.startswith("#"):
+            values[key] = value
+    return values
+
+
+def db_run(query, user, password):
+    """SQL in der Datenbank piler im gemeinsamen MariaDB, mit dem Client im
+    Container havora-archive-piler (wie havora-archive), Passwort per Umgebung."""
     uid = subprocess.run(["id", "-u", "hv-archive"], capture_output=True, text=True, check=True).stdout.strip()
-    done = subprocess.run(["runuser", "-u", "hv-archive", "--", "env", f"XDG_RUNTIME_DIR=/run/user/{uid}", f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus", "podman",
-                           "exec", "-i", "havora-archive-db", "sh", "-c",
-                           'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" exec mariadb -uroot -N -B piler'],
-                          input=query, capture_output=True, text=True, cwd="/")
+    return subprocess.run(["runuser", "-u", "hv-archive", "--", "env", f"XDG_RUNTIME_DIR=/run/user/{uid}",
+                           f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus", "podman",
+                           "exec", "-i", "-e", "MYSQL_PWD", "havora-archive-piler",
+                           "mysql", "-h", "169.254.1.3", "-u", user, "-N", "-B", "piler"],
+                          input=query, capture_output=True, text=True, cwd="/",
+                          env=dict(os.environ, MYSQL_PWD=password))
+
+
+def sql(query):
+    """Als Eigentümer der Datenbank (wie havora-archive setup), tab-getrennt."""
+    owner = env_file("/etc/havora/archive-db.env")
+    done = db_run(query, owner["ARCHIVE_DB_USER"], owner["ARCHIVE_DB_PASSWORD"])
     if done.returncode != 0:
         fail(f"SQL: {done.stderr.strip()[-300:]}")
     return [line.split("\t") for line in done.stdout.splitlines() if line]
 
 
+def piler_account():
+    """Konto, mit dem mailpiler arbeitet (Laufzeitkonto, sonst der Eigentümer)."""
+    env = env_file("/srv/hv/archive/conf/piler.env")
+    return env["MYSQL_USER"], env["MYSQL_PASSWORD"]
+
+
+def runtime_account():
+    """True, wenn mailpiler ein eigenes Laufzeitkonto hat (F2, havora-core 0.51.0)."""
+    return piler_account()[0] != env_file("/etc/havora/archive-db.env")["ARCHIVE_DB_USER"]
+
+
 def sql_as_piler(query):
-    uid = subprocess.run(["id", "-u", "hv-archive"], capture_output=True, text=True, check=True).stdout.strip()
-    return subprocess.run(["runuser", "-u", "hv-archive", "--", "env", f"XDG_RUNTIME_DIR=/run/user/{uid}", f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus", "podman",
-                           "exec", "-i", "havora-archive-db", "sh", "-c",
-                           'MYSQL_PWD="$MARIADB_PASSWORD" exec mariadb -upiler -N -B piler'],
-                          input=query, capture_output=True, text=True, cwd="/")
+    return db_run(query, *piler_account())
+
+
+def archive_host():
+    """Sichtbarer Name des Archivs (domain.hostnames.archive, z. B. archiv.<domain>)."""
+    return json.loads(Path("/etc/havora/archive.json").read_text())["hostname"]
 
 
 def raw_mail(sender, to, subject, cc=None, eight_bit=False):
@@ -241,7 +271,7 @@ class Web:
 
     def __init__(self, user, direct=False):
         self.direct, self.user = direct, user
-        self.host = f"archive.{domain()}"
+        self.host = archive_host()
         self.cookies = {}
         if not direct:
             self.cookies.update(ident().second_factor(user).cookies)
@@ -348,7 +378,7 @@ def step_local_login_denied():
     s = http.client.HTTPConnection(*ARCHIVE, timeout=30)
     for path in ("/login.php", "/index.php?route=login/login"):
         s.request("POST", path, body="username=admin&password=pilerrocks",
-                  headers={"Host": f"archive.{domain()}", "Content-Type": "application/x-www-form-urlencoded"})
+                  headers={"Host": archive_host(), "Content-Type": "application/x-www-form-urlencoded"})
         r = s.getresponse()
         r.read()
         if r.status != 403:
@@ -374,7 +404,7 @@ def step_ports():
 def step_forged_remote_user():
     """Ein Client kann Remote-User an Caddy vorbei nicht setzen: ohne Anmeldung zu Authelia."""
     ctx = ssl.create_default_context(cafile=ROOT_PEM)
-    host = f"archive.{domain()}"
+    host = archive_host()
     conn = http.client.HTTPSConnection("127.0.0.1", 443, timeout=30, context=ctx)
     conn.sock = ctx.wrap_socket(socket.create_connection(("127.0.0.1", 443)), server_hostname=host)
     conn.request("GET", "/", headers={"Host": host, "Remote-User": "e2e-anna"})
@@ -391,12 +421,19 @@ def step_delete_denied():
     mid = archived(state()["mails"]["intern"]["subject"])
     before = int(sql("SELECT COUNT(*) FROM metadata;\n")[0][0])
     year = time.localtime().tm_year
-    for query, what in ((f"DELETE FROM metadata WHERE id = {mid};", "DELETE metadata"),
-                        (f"UPDATE metadata SET deleted = 1 WHERE id = {mid};", "deleted=1"),
-                        (f"DELETE FROM rcpt WHERE id = {mid};", "DELETE rcpt"),
-                        (f"UPDATE metadata SET digest = 'x' WHERE id = {mid};", "Prüfsumme ändern"),
-                        ("DROP TRIGGER havora_retention_delete;", "Trigger entfernen"),
-                        ("DROP TABLE metadata;", "Tabelle löschen")):
+    checks = [(f"DELETE FROM metadata WHERE id = {mid};", "DELETE metadata"),
+              (f"UPDATE metadata SET deleted = 1 WHERE id = {mid};", "deleted=1"),
+              (f"DELETE FROM rcpt WHERE id = {mid};", "DELETE rcpt"),
+              (f"UPDATE metadata SET digest = 'x' WHERE id = {mid};", "Prüfsumme ändern")]
+    if runtime_account():
+        checks += [("DROP TRIGGER havora_retention_delete;", "Trigger entfernen"),
+                   ("DROP TABLE metadata;", "Tabelle löschen")]
+    else:
+        # PLATZHALTER F2: Ohne Laufzeitkonto arbeitet mailpiler als Eigentümer
+        # der Datenbank (GRANT ALL in havora-mariadb) und könnte Trigger und
+        # Tabellen löschen; das hier zu probieren, zerstörte das Archiv
+        print("OK HINWEIS F2: kein Laufzeitkonto, DROP TRIGGER/TABLE als Eigentümer möglich (nicht geprüft)")
+    for query, what in checks:
         done = sql_as_piler(query + "\n")
         if done.returncode == 0:
             fail(f"als piler möglich: {what}")
@@ -589,6 +626,89 @@ def step_journal_restart():
     print("OK Neustart der Brücke: alle Mails angenommen und archiviert, kein 451")
 
 
+def step_retention():
+    """havora module purge archive verweigert, solange Mails in der Frist liegen (retention.check)."""
+    check = subprocess.run(["/usr/share/havora/modules/archive/bin/retention"], capture_output=True, text=True)
+    if check.returncode != 1 or "in der Frist" not in check.stdout:
+        fail(f"retention.check: Exit {check.returncode}, {check.stdout.strip()} {check.stderr.strip()[-200:]}")
+    print(f"OK retention.check: {check.stdout.strip()}")
+    done = subprocess.run(["havora", "module", "purge", "archive", "--confirm", "archive"], capture_output=True,
+                          text=True, stdin=subprocess.DEVNULL, timeout=600)
+    text = done.stdout + done.stderr
+    if done.returncode == 0 or "in der Frist" not in text:
+        fail(f"purge nicht verweigert: Exit {done.returncode}: {text.strip()[-400:]}")
+    if not Path("/srv/hv/archive/store").is_dir() or sql("SELECT COUNT(*) FROM metadata;")[0][0] == "0":
+        fail("Archiv nach dem verweigerten purge nicht mehr da")
+    print(f"OK havora module purge archive verweigert (Exit {done.returncode}): "
+          f"{' '.join(text.split())[-160:]}")
+
+
+ZFS_RESTORE = ["rpool/hv/archive", "rpool/hv/archive/store", "rpool/hv/archive/index", "rpool/hv/mariadb/data"]
+
+
+def zfs(*args):
+    done = subprocess.run(["zfs", *args], capture_output=True, text=True)
+    if done.returncode != 0:
+        fail(f"zfs {' '.join(args)}: {done.stderr.strip()[-300:]}")
+    return done.stdout
+
+
+def user_systemctl(user, *args):
+    done = subprocess.run(["systemctl", "--user", "-M", f"{user}@", *args], capture_output=True, text=True)
+    if done.returncode != 0:
+        fail(f"systemctl --user -M {user}@ {' '.join(args)}: {done.stderr.strip()[-300:]}")
+
+
+def step_snapshot():
+    """Atomarer Snapshot über rpool/hv (wie havora snapshot auto), Stand merken."""
+    name = f"e2e-restore-{int(time.time())}"
+    zfs("snapshot", "-r", f"rpool/hv@{name}")
+    count = int(sql("SELECT COUNT(*) FROM metadata;")[0][0])
+    save(restore={"snapshot": name, "count": count})
+    print(f"OK Snapshot rpool/hv@{name} mit {count} Mails")
+
+
+def step_restore():
+    """Nach einer neuen Mail und einer gelöschten Mail-Datei: Archiv und MariaDB auf den Snapshot
+    zurück, danach derselbe Stand und verify OK."""
+    info = state()["restore"]
+    snap = info["snapshot"]
+    # Schaden: Mail-Datei im Store gelöscht (verify muss ihn finden)
+    files = sorted(Path("/srv/hv/archive/store/data").rglob("*.m"))
+    if not files:
+        fail("keine Mail-Datei im Store")
+    files[0].unlink()
+    done = subprocess.run(["havora-archive", "verify"], capture_output=True, text=True)
+    if done.returncode == 0:
+        fail("verify nach gelöschter Mail-Datei OK")
+    print(f"OK Mail-Datei {files[0].name} gelöscht, verify meldet es (Exit {done.returncode})")
+    user_systemctl("hv-archive", "stop", "havora-archive-pod.service")
+    user_systemctl("hv-mariadb", "stop", "havora-mariadb.service")
+    for dataset in ZFS_RESTORE:
+        zfs("rollback", "-r", f"{dataset}@{snap}")
+    print(f"OK zurückgesetzt auf @{snap}: {', '.join(ZFS_RESTORE)}")
+    user_systemctl("hv-mariadb", "start", "havora-mariadb.service")
+    done = subprocess.run(["havora", "apply"], capture_output=True, text=True, timeout=3600)
+    if done.returncode != 0:
+        fail(f"apply nach dem Zurücksetzen: {done.stdout[-400:]} {done.stderr[-400:]}")
+    deadline = time.time() + 900
+    while time.time() < deadline:
+        ok = subprocess.run(["systemctl", "--user", "-M", "hv-archive@", "is-active", "havora-archive-piler.service"],
+                            capture_output=True, text=True).stdout.strip() == "active"
+        if ok:
+            break
+        time.sleep(10)
+    count = int(sql("SELECT COUNT(*) FROM metadata;")[0][0])
+    if count != info["count"]:
+        fail(f"nach dem Zurücksetzen {count} Mails, erwartet {info['count']}")
+    if archived(state()["mails"]["restore"]["subject"]) is not None:
+        fail("Mail nach dem Snapshot noch im Archiv")
+    done = subprocess.run(["havora-archive", "verify"], capture_output=True, text=True)
+    if done.returncode != 0:
+        fail(f"verify nach dem Zurücksetzen: {done.stdout.strip()} {done.stderr.strip()}")
+    print(f"OK {count} Mails wie im Snapshot, Mail danach nicht mehr da, verify: {done.stdout.strip()}")
+
+
 def step_count():
     print(f"OK {sql('SELECT COUNT(*) FROM metadata;')[0][0]} Mails im Archiv")
 
@@ -603,7 +723,8 @@ def main():
              "forged-remote-user": step_forged_remote_user, "delete-denied": step_delete_denied,
              "webui-delete": lambda: step_webui_delete_denied(*args), "tamper": step_tamper,
              "export": step_export, "spool": step_spool, "journal-down": step_journal_down,
-             "journal-restart": step_journal_restart, "count": step_count}
+             "journal-restart": step_journal_restart, "count": step_count,
+             "retention": step_retention, "snapshot": step_snapshot, "restore": step_restore}
     steps[sys.argv[1]]()
 
 

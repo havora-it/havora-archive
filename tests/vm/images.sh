@@ -6,7 +6,7 @@
 # eine Ausnahme. Ohne Argument: nichts tun (Images aus freehold-images).
 set -eu
 [ "${1:-}" = override ] || exit 0
-names="havora-archive/piler havora-archive/mariadb havora-archive/manticore"
+names="havora-archive/piler havora-archive/manticore"
 : >/etc/containers/registries.conf.d/98-e2e-archive.conf
 for n in $names; do
 	cat >>/etc/containers/registries.conf.d/98-e2e-archive.conf <<C

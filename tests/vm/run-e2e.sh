@@ -3,9 +3,10 @@
 # shellcheck disable=SC2029,SC2086
 # E2E havora-archive auf dem Proxmox der Sandbox (als root dort): frische VM
 # mit bashclub OS aus der ISO, Minimalausstattung (core/host, firewall,
-# crowdsec, identity, proxy, vault, antivirus) aus havora-testing (apt über
-# den apt-Cache), dazu havora-mail und havora-archive aus <eingabe>. Images
-# des Archivs aus der Test-Registry (archiv-e2e/…, images.sh).
+# crowdsec, identity, proxy, vault, antivirus, mariadb) aus havora-testing
+# (apt über den apt-Cache), dazu havora-mail und havora-archive (und
+# havora-core, falls in <eingabe>) aus <eingabe>. Images aus der
+# Test-Registry (signiert; IMAGES=override: archiv-e2e/…, images.sh).
 #
 # Geprüft: Einrichtung in einem apply, Container healthy, Schutz der
 # Datenbank; Mail eingehend, ausgehend, intern und mit Bcc im Archiv samt
@@ -16,11 +17,15 @@
 # möglich (piler, WebUI, pilerpurge, Frist verkürzen); Integritätsprüfung
 # erkennt ein geändertes Bit; Export (Z3); Spool bei ausgefallenem piler,
 # Socket-Aktivierung (Neustart der Brücke ohne 451), 451 und CRIT ohne
-# Socket, danach WARN (Milter-Fehler bei Stalwart); Neustart. Danach VM löschen (--keep: behalten).
+# Socket, danach WARN (Milter-Fehler bei Stalwart); purge verweigert
+# (Aufbewahrungspflicht); Wiederherstellung aus einem Snapshot (archive*
+# und mariadb/data auf denselben Snapshot, verify OK); sichtbarer Name
+# archiv.<domain> (domain.hostnames.archive); Neustart. Danach VM löschen
+# (--keep: behalten).
 #
 # Aufruf: run-e2e.sh <eingabe> [--keep]
 # <eingabe>: aus tests/vm/eingabe.sh
-# VMID, IP, MAC, PORT: Test-VM (Standard 9287, 10.91.0.187) und Port des
+# VMID, IP, MAC, PORT: Test-VM (Standard 9280, 10.91.0.180) und Port des
 #   Antwortdatei-Servers
 # IMAGES=override: Images aus registry.havora-it.de/archiv-e2e/… (vor der
 #   Veröffentlichung durch freehold-images)
@@ -30,14 +35,14 @@
 set -u
 input=$(cd "$1" && pwd)
 keep=${2:-}
-vmid=${VMID:-9287}
-ip=${IP:-10.91.0.187}
-mac=${MAC:-52:54:00:91:01:87}
+vmid=${VMID:-9280}
+ip=${IP:-10.91.0.180}
+mac=${MAC:-52:54:00:91:01:80}
 infra=10.91.0.20
 domain=e2e.example.org
 havora_apt=${HAVORA_APT:-http://192.168.221.6:8080/pulp/content/havora/testing}
 apt_proxy=${APT_PROXY:-http://10.91.0.20:3142}
-packages="havora-host havora-firewall havora-crowdsec havora-identity havora-proxy havora-vault havora-antivirus"
+packages="havora-host havora-firewall havora-crowdsec havora-identity havora-proxy havora-vault havora-antivirus havora-mariadb"
 failed=0
 out=/tmp/e2e-archive-$vmid
 ssh_opts="-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5"
@@ -90,7 +95,7 @@ status_ok() {
 
 if [ -z "${SKIP_SETUP:-}" ]; then
 	echo "== VM $vmid ($ip) mit bashclub OS aus der ISO (12 GB RAM)"
-	MEMORY=12288 DISK=30 PORT=${PORT:-8187} sh "$input/bashclub-os-sut.sh" "$vmid" "$ip" "$mac" || { echo "Installation gescheitert"; exit 1; }
+	MEMORY=12288 DISK=30 PORT=${PORT:-8180} sh "$input/bashclub-os-sut.sh" "$vmid" "$ip" "$mac" || { echo "Installation gescheitert"; exit 1; }
 	wait_sut || { echo "Testserver nicht erreichbar"; exit 1; }
 
 	thp=$(infra "sudo tang-show-keys" | head -1)
@@ -120,9 +125,10 @@ echo "== Einrichtung"
 check "havora validate" sut "havora validate"
 check "havora apply" sut "havora apply >/tmp/apply.txt 2>&1 || { grep -v -e '^  ' -e WARNUNG /tmp/apply.txt | tail -40; exit 1; }"
 check "Idempotenz: apply -n leer" sut "havora apply -n | grep -qx 'Keine Änderungen.'"
-check "Archiv: Pod mit piler, MariaDB, Manticore, Journal-Brücke healthy" healthy_wait archive "db index piler journal"
+check "Archiv: Pod mit piler, Manticore, Journal-Brücke healthy" healthy_wait archive "index piler journal"
+check "MariaDB (havora-mariadb) healthy" healthy_wait mariadb "mariadb"
 check "Mail healthy" healthy mail "stalwart bulwark sso clamav"
-check "Datasets (db/index 16K, export 1M), Konfiguration 0600, Quadlets ohne Secrets" sut "zfs get -H -o value recordsize rpool/hv/archive/db | grep -qx 16K && zfs get -H -o value recordsize rpool/hv/archive/export | grep -qx 1M && test \"\$(stat -c '%a %U' /srv/hv/archive/conf/piler.conf)\" = '600 hv-archive' && ! grep -rqF \"\$(cat /var/lib/havora/secrets/archive_db)\" /etc/containers/systemd/"
+check "Datasets (index 16K, export 1M ohne Snapshots, kein archive/db), Konfiguration 0600, Quadlets ohne Secrets" sut "zfs get -H -o value recordsize rpool/hv/archive/index | grep -qx 16K && zfs get -H -o value recordsize rpool/hv/archive/export | grep -qx 1M && zfs get -H -o value com.sun:auto-snapshot rpool/hv/archive/export | grep -qx false && ! zfs list rpool/hv/archive/db >/dev/null 2>&1 && test \"\$(stat -c '%a %U' /srv/hv/archive/conf/piler.conf)\" = '600 hv-archive' && test \"\$(stat -c '%a %U' /etc/havora/archive-db.env)\" = '600 root' && ! grep -rqF \"\$(sed -n 's/^ARCHIVE_DB_PASSWORD=//p' /etc/havora/archive-db.env)\" /etc/containers/systemd/"
 check "Ports: 18090 und 7358 nur 127.0.0.1, piler-smtp nicht auf dem Host" sut "ss -Htln | awk '{print \$4}' >/tmp/ports.txt; test \"\$(grep -E ':(18090|7358)\$' /tmp/ports.txt | sort -u | tr '\\n' ' ')\" = '127.0.0.1:18090 127.0.0.1:7358 ' && ! grep -qE ':(25|12525)\$' /tmp/ports.txt"
 check "setup: CA des DC, AD-Gruppen, Trigger, lokale Konten gesperrt" sut "havora-archive setup --strict --timeout 1200 && havora-archive info | tee /dev/stderr | python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d[\"triggers\"]) == 5 and d[\"local_accounts_open\"] == 0 and not d[\"purge_enabled\"]' && samba-tool group show havora-archive-auditors >/dev/null && test -s /srv/hv/archive/tls/dc-ca.pem"
 check "Stalwart: Journal-Milter 127.0.0.1:7358 eingetragen" sut "/usr/share/havora/modules/mail/bin/stalwart-config --env-file /srv/hv/mail/stalwart.env get MtaMilter | tee /dev/stderr | grep -q '\"port\": 7358'"
@@ -160,6 +166,7 @@ check "Löschen vor Ablauf: piler, Frist verkürzen, pilerpurge" ae delete-denie
 check "Löschen im WebUI (Prüferin) wirkungslos" ae webui-delete e2e-anna
 check "Integrität: geändertes Bit erkannt, danach wieder OK" ae tamper
 check "Export für die Betriebsprüfung (Z3)" ae export
+check "purge verweigert (Aufbewahrungspflicht, retention.check)" ae retention
 check "Legal Hold: anlegen und anzeigen" sut "havora-archive legal-hold add e2e-bert@$domain && havora-archive legal-hold list | grep -qx e2e-bert@$domain"
 
 echo "== Ausfälle"
@@ -168,13 +175,21 @@ check "Socket-Aktivierung: Brücke gestoppt bzw. im Neustart, Stalwart nimmt an"
 check "Socket und Brücke gestoppt: Stalwart 451, CRIT; danach WARN (Milter-Fehler)" ae journal-down
 check "Status: Archiv, Journal, Integrität, Aufbewahrung OK" status_ok
 check "Idempotenz nach den Prüfungen: apply -n leer" sut "havora apply -n | grep -qx 'Keine Änderungen.'"
-sut "echo MESSUNG Speicher: piler \$(systemctl --user -M hv-archive@ show -P MemoryCurrent havora-archive-piler.service), MariaDB \$(systemctl --user -M hv-archive@ show -P MemoryCurrent havora-archive-db.service), Manticore \$(systemctl --user -M hv-archive@ show -P MemoryCurrent havora-archive-index.service), Brücke \$(systemctl --user -M hv-archive@ show -P MemoryCurrent havora-archive-journal.service) Byte" | sed 's/^/       /'
+sut "echo MESSUNG Speicher: piler \$(systemctl --user -M hv-archive@ show -P MemoryCurrent havora-archive-piler.service), MariaDB gesamt \$(systemctl --user -M hv-mariadb@ show -P MemoryCurrent havora-mariadb.service), Manticore \$(systemctl --user -M hv-archive@ show -P MemoryCurrent havora-archive-index.service), Brücke \$(systemctl --user -M hv-archive@ show -P MemoryCurrent havora-archive-journal.service) Byte" | sed 's/^/       /'
+
+echo "== Wiederherstellung aus einem Snapshot"
+check "Snapshot rpool/hv (rekursiv, atomar)" ae snapshot
+check "Mail nach dem Snapshot im Archiv" sh -c "ssh $ssh_opts root@$ip 'MAIL_ADDR=127.0.0.1 python3 /root/archive-e2e.py send-one restore e2e-anna e2e-bert@$domain' && ssh $ssh_opts root@$ip 'python3 /root/archive-e2e.py wait restore'"
+check "Mail-Datei gelöscht, archive* und mariadb/data zurück auf den Snapshot, Stand und verify OK" ae restore
+check "Archiv nach der Wiederherstellung healthy" healthy_wait archive "index piler journal"
+check "Prüferin nach der Wiederherstellung über Caddy und Authelia" ae web e2e-anna intern,aussen,bcc,eingang
+check "apply -n nach der Wiederherstellung leer" sut "havora apply -n | grep -qx 'Keine Änderungen.'"
 
 echo "== Neustart"
 sut "systemctl reboot" 2>/dev/null
 check "Testserver wieder erreichbar" wait_sut
 check "rpool/hv entsperrt" sut "timeout 120 sh -c 'until test \$(zfs get -H -o value keystatus rpool/hv) = available; do sleep 3; done'"
-check "Archiv nach Neustart healthy" healthy_wait archive "db index piler journal"
+check "Archiv nach Neustart healthy" healthy_wait archive "index piler journal"
 check "Mail nach Neustart healthy" healthy_wait mail "stalwart bulwark sso clamav"
 check "Archiv nach Neustart vollständig, Integrität OK" sh -c "ssh $ssh_opts root@$ip 'python3 /root/archive-e2e.py count' && ssh $ssh_opts root@$ip 'havora-archive verify'"
 check "Neue Mail nach Neustart im Archiv" sh -c "ssh $ssh_opts root@$ip 'MAIL_ADDR=127.0.0.1 python3 /root/archive-e2e.py send-one neustart e2e-anna e2e-bert@$domain' && ssh $ssh_opts root@$ip 'python3 /root/archive-e2e.py wait neustart'"
