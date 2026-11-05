@@ -4,7 +4,7 @@
     "archive": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Mailarchiv havora-archive auf Basis von mailpiler Community Edition unter archive.<domain.primary> (übersteuerbar mit domain.hostnames.archive), ab Werk auf die GoBD ausgerichtet (ADR 0028). Jede Mail, die Stalwart (havora-mail) annimmt, kommt samt Envelope (auch Bcc) ins Archiv. Anmeldung nur per SSO über Authelia (2FA); Nutzer sehen die Mails ihrer Adressen, Prüfer (AD-Gruppe auditor_group) alle. Keine Rechtsberatung: Fristen und Verfahrensdokumentation verantwortet der Kunde.",
+      "description": "Mailarchiv havora-archive auf Basis von mailpiler Community Edition unter archive.<domain.primary> (übersteuerbar mit domain.hostnames.archive, z. B. archiv). Basismodul, kommt mit havora-mail. Unterstützt die GoBD technisch (ADR 0028); keine Konformitätszusage. Jede Mail, die Stalwart (havora-mail) annimmt, kommt samt Envelope (auch Bcc) ins Archiv. Anmeldung nur per SSO über Authelia (2FA); Nutzer sehen die Mails ihrer Adressen, Prüfer (AD-Gruppe auditor_group) alle. Keine Rechtsberatung: Fristen und Verfahrensdokumentation verantwortet der Kunde.",
       "properties": {
         "retention_years": {
           "type": "integer",

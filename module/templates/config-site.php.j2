@@ -2,12 +2,14 @@
 {%- set realm = config.identity.realm | lower -%}
 {%- set base_dn = 'DC=' ~ realm.split('.') | join(',DC=') -%}
 {%- set account = ldap_account() -%}
+{%- set db = database('piler') -%}
 <?php
 // Von havora verwaltet (Modul archive) – nicht von Hand ändern.
 // Einstellungen des WebUI von mailpiler (überschreiben config.php des
 // Images). Anmeldung nur per SSO: Authelia (2FA) vor havora-proxy setzt
 // Remote-User, nginx im Container reicht es als REMOTE_USER weiter (nur mit
-// dem Token des Proxys, piler-nginx.conf). Rollen aus AD-Gruppen.
+// Verbindungen von hv-proxy, Host-Firewall 50-archive.nft). Rollen aus
+// AD-Gruppen.
 
 // Sitzung an die Anmeldung bei Authelia binden: Wechselt Remote-User (andere
 // Person im selben Browser, Abmelden bei Authelia), beginnt eine neue
@@ -38,10 +40,12 @@ $config['DEFAULT_LANG'] = '{{ 'de' if (config.customer.locale | default('de_DE')
 $config['TIMEZONE'] = '{{ config.customer.timezone }}';
 
 $config['DB_DRIVER'] = 'mysql';
-$config['DB_HOSTNAME'] = '127.0.0.1';
-$config['DB_DATABASE'] = 'piler';
-$config['DB_USERNAME'] = 'piler';
-$config['DB_PASSWORD'] = '{{ secret('archive_db') }}';
+// Gemeinsames MariaDB (havora-mariadb) auf dem Host, im Pod 169.254.1.3
+// (Port 3306, Vorgabe von PDO)
+$config['DB_HOSTNAME'] = '169.254.1.3';
+$config['DB_DATABASE'] = '{{ db.name }}';
+$config['DB_USERNAME'] = '{{ db.get('runtime_user') or db.user }}';
+$config['DB_PASSWORD'] = '{{ db.get('runtime_password') or db.password }}';
 $config['SPHINX_HOSTNAME'] = '127.0.0.1:9306';
 $config['SPHINX_HOSTNAME_READONLY'] = '127.0.0.1:9307';
 $config['RT'] = 1;

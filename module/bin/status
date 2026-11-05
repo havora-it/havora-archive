@@ -35,7 +35,7 @@ HOME = Path(os.environ.get("HAVORA_HOME") or "/srv/hv/archive")
 STATE = Path(os.environ.get("HAVORA_ARCHIVE_STATE", "/var/lib/havora-archive"))
 CONF = Path(os.environ.get("HAVORA_ARCHIVE_CONF", "/etc/havora/archive.json"))
 NOW = float(os.environ.get("HAVORA_ARCHIVE_NOW") or time.time())
-UNITS = ["havora-archive-db.service", "havora-archive-index.service", "havora-archive-piler.service",
+UNITS = ["havora-archive-index.service", "havora-archive-piler.service",
          "havora-archive-journal.service"]
 SOCKET = "havora-archive-journal.socket"
 USER = "hv-archive"

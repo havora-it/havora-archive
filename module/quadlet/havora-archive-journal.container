@@ -42,7 +42,7 @@ ExecStartPre=mkdir -p %h/state/spool
 Restart=on-failure
 RestartSec=10s
 TimeoutStartSec=600
-MemoryHigh=192M
+MemoryHigh=128M
 MemoryMax=256M
 
 [Install]

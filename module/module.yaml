@@ -1,22 +1,22 @@
 # Mailarchiv (Paket havora-archive) auf Basis von mailpiler Community
-# Edition (GPL-3.0-only), ab Werk auf die GoBD ausgerichtet (ADR 0028).
-# Rootless beim Dienstnutzer hv-archive, alle Container im Pod
-# havora-archive:
+# Edition (GPL-3.0-only); unterstützt die GoBD technisch (ADR 0028, keine
+# Konformitätszusage). Rootless beim Dienstnutzer hv-archive, alle
+# Container im Pod havora-archive:
 # - havora-archive-piler: piler-smtp (nur im Pod), piler (Store
 #   verschlüsselt, SHA-256 je Mail), WebUI (127.0.0.1:18090)
-# - havora-archive-db: MariaDB (mailpiler kann kein PostgreSQL)
 # - havora-archive-index: Manticore (Volltextsuche)
 # - havora-archive-journal: Milter für Stalwart (127.0.0.1:7358): jede
 #   angenommene Mail mit Envelope (auch Bcc) ins Archiv, sonst Spool;
 #   Socket-Aktivierung (havora-archive-journal.socket), Neustarts ohne 451
+# Datenbank piler im gemeinsamen MariaDB (havora-mariadb, ADR 0030).
 # Anmeldung nur per SSO (Authelia, 2FA), Rollen aus AD-Gruppen.
 name: archive
 package: havora-archive
-# Optionales Modul (havora module enable archive)
-tier: optional
+# Basismodul (Entscheidung Thorsten 2026-11-05, F1): aktiv, sobald das
+# Paket installiert ist. Es kommt mit havora-mail über dessen requires
+# (archive), nicht über ein Depends im Paket von havora-mail
+tier: base
 user: hv-archive
-# LDAP-Lesekonto havora-ldap-archive: Adressen und Gruppen des angemeldeten
-# Nutzers (mail, proxyAddresses, Gruppen mit Mail), Rollen
 ldap_accounts:
   - name: archive
 datasets:
@@ -27,26 +27,46 @@ datasets:
   # Store: je Mail eine Datei (zlib + Verschlüsselung), einmal geschrieben;
   # Vorgabe-recordsize (Dateien klein, kein Überschreiben)
   - name: archive/store
-  # MariaDB (InnoDB-Seiten 16K)
-  - name: archive/db
-    properties: {recordsize: 16K}
-  # Manticore (Index, aus DB und Store neu aufbaubar)
+  # Manticore (Index, aus Datenbank und Store neu aufbaubar; trotzdem
+  # gesichert, der Neuaufbau dauert bei großen Archiven Stunden)
   - name: archive/index
     properties: {recordsize: 16K}
-  # Exporte für die Betriebsprüfung, temporär die Integritätsprüfung
+  # Exporte für die Betriebsprüfung, temporär die Integritätsprüfung:
+  # abgeleitete Daten, ohne regelmäßige Snapshots
   - name: archive/export
-    properties: {recordsize: 1M}
-# identity: AD (Rollen, Adressen) und Authelia; proxy: archive.<domain>
-requires: [host, identity, proxy]
-# archive.<domain>; übersteuerbar mit domain.hostnames.archive
+    properties: {recordsize: 1M, "com.sun:auto-snapshot": "false"}
+# identity: AD (Rollen, Adressen) und Authelia; proxy: archive.<domain>;
+# mariadb: Datenbank piler. Nicht mail (sonst Zyklus: mail braucht archive)
+requires: [host, identity, proxy, mariadb]
+# Metadaten, Empfänger, Trigger der Aufbewahrung im gemeinsamen MariaDB
+# (havora-mariadb). Das Konto piler hat dort alle Rechte auf die Datenbank;
+# havora-archive setup legt damit die Trigger an.
+# PLATZHALTER F2 (Laufzeitkonto ohne DROP/TRIGGER/ALTER, havora-core
+# >= 0.51.0, parallel in Arbeit): runtime_account: true ergänzen, sobald
+# gemergt. Die Templates nehmen dann von selbst das Laufzeitkonto
+# (database('piler').runtime_user), setup weiter den Eigentümer.
+databases:
+  - {name: piler, engine: mariadb}
+# Aufbewahrungspflicht: havora module purge archive verweigert, solange
+# eine Mail in der Frist liegt oder ein Legal Hold besteht
+retention:
+  reason: "Aufbewahrungsfrist archivierter Mails (§ 147 AO, § 257 HGB)"
+  check: bin/retention
+hooks:
+  # purge: AD-Gruppen der Rollen und Zustand unter /var/lib/havora-archive
+  # entfernen, Hinweis auf piler.key (mit dem Dataset weg)
+  purge: bin/purge
+# archive.<domain>; übersteuerbar mit domain.hostnames.archive (z. B.
+# archiv, als Vorgabe des Einrichtungsassistenten)
 hostnames: [archive]
 secrets:
-  # MariaDB: root (nur havora-archive setup im Container) und piler
-  - {name: archive_db_root, type: password}
-  - {name: archive_db, type: password}
-  # Token der Journal-Brücke an piler (security_header)
-  - {name: archive_journal, type: token}
-healthchecks: [havora-archive-db, havora-archive-index, havora-archive-piler, havora-archive-journal]
+  # Token der Journal-Brücke an piler (security_header): beide Container
+  # lesen es beim Start, neuer Wert = Neustart beider. Der Schlüssel der
+  # Mails (piler.key) ist kein havora-Secret und wird nie rotiert: Er liegt
+  # in etc/ des Datasets archive, ohne ihn sind archivierte Mails
+  # unlesbar
+  - {name: archive_journal, type: token, rotate: restart}
+healthchecks: [havora-archive-index, havora-archive-piler, havora-archive-journal]
 notices:
   - when: "config.mail is not defined"
     path: archive
@@ -68,6 +88,19 @@ notices:
     path: archive/public
     message: >-
       Mailarchiv nur über WireGuard bzw. interne Netze erreichbar
+  # Monatliche Snapshots (havora snapshot auto) des Archivs: lokal und auf
+  # dem Replikationsziel mindestens 12 (Entscheidung Thorsten 2026-11-05,
+  # F5), damit eine Manipulation bis zur nächsten Prüfung zurückholbar ist
+  - when: >-
+      (config.get('storage', {}).get('snapshots', {}).get('datasets', {}).get('archive/store')
+      or config.get('storage', {}).get('snapshots', {}).get('datasets', {}).get('archive')
+      or {}).get('monthly', config.get('storage', {}).get('snapshots', {}).get('monthly', 12)) < 12
+    path: storage/snapshots
+    message: >-
+      Weniger als 12 monatliche Snapshots für das Mailarchiv (archive,
+      archive/store): Veränderte oder gelöschte Mails lassen sich dann nur
+      kürzer aus Snapshots zurückholen. Vorgabe für das Archiv: mindestens 12
+      monthly, lokal und auf dem Replikationsziel (bashclub-zsync)
 status_checks:
   - run: bin/status
 files:
@@ -106,17 +139,11 @@ files:
     owner: hv-archive
     reload: [havora-archive-index.service]
     restart: true
-  - template: db.env.j2
-    dest: "{{ home }}/conf/db.env"
-    owner: hv-archive
+  # Eigentümer der Datenbank piler für havora-archive setup (Trigger,
+  # Sperren der lokalen Konten); nur root, nie im Container hinterlegt
+  - template: db-owner.env.j2
+    dest: /etc/havora/archive-db.env
     mode: "0600"
-    reload: [havora-archive-db.service]
-    restart: true
-  - template: mariadb.cnf.j2
-    dest: "{{ home }}/conf/mariadb.cnf"
-    owner: hv-archive
-    reload: [havora-archive-db.service]
-    restart: true
   - template: journal.env.j2
     dest: "{{ home }}/conf/journal.env"
     owner: hv-archive
@@ -140,7 +167,6 @@ files:
     reload: [havora-firewall.service]
 quadlets:
   - file: havora-archive.pod
-  - file: havora-archive-db.container
   - file: havora-archive-index.container
   - file: havora-archive-piler.container
   - file: havora-archive-journal.container
@@ -150,7 +176,7 @@ quadlets:
 sockets:
   - file: havora-archive-journal.socket
 enable:
-  # CA des DC, AD-Gruppen, Schutz der Datenbank (Trigger, Rechte, lokale
+  # CA des DC, AD-Gruppen, Schutz der Datenbank (Trigger, lokale
   # Konten); beim ersten apply laufen die Container noch nicht: dann
   # „ausstehend“ (Status), der Timer zieht alle 10 Minuten nach
   - havora-archive-setup.service

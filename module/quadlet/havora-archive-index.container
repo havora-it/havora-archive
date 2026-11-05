@@ -45,7 +45,7 @@ Restart=on-failure
 RestartSec=10s
 TimeoutStartSec=600
 MemoryHigh=384M
-MemoryMax=512M
+MemoryMax=768M
 
 [Install]
 WantedBy=default.target

@@ -2,6 +2,7 @@
     1.4.9, nur Abweichungen kommentiert). Kopiert von container/piler-start
     nach /etc/piler (0600 piler). -#}
 {%- set a = config.archive -%}
+{%- set db = database('piler') -%}
 ; Von havora verwaltet (Modul archive) – nicht von Hand ändern.
 archive_address=
 ; GoBD Vollständigkeit: auch Mails ohne Message-ID archivieren (Vorgabe 0
@@ -40,12 +41,12 @@ min_word_len=1
 mmap_dedup_test=0
 mysql_connect_timeout=2
 mysqlcharset=utf8mb4
-mysqldb=piler
-mysqlhost=127.0.0.1
-mysqlport=3306
-mysqlpwd={{ secret('archive_db') }}
+mysqldb={{ db.name }}
+mysqlhost=169.254.1.3
+mysqlport={{ db.port }}
+mysqlpwd={{ db.get('runtime_password') or db.password }}
 mysqlsocket=
-mysqluser=piler
+mysqluser={{ db.get('runtime_user') or db.user }}
 number_of_worker_processes=2
 pemfile=/etc/piler/piler.pem
 pidfile=/var/piler/run/piler.pid

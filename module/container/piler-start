@@ -52,9 +52,11 @@ fi
 chown piler:piler /etc/piler/piler.pem
 chmod 0600 /etc/piler/piler.pem
 
-# Zugang zur Datenbank für die Werkzeuge von piler (pilerpurge, Skripte)
-printf '[client]\nhost = 127.0.0.1\nuser = %s\npassword = %s\n[mysqldump]\nhost = 127.0.0.1\nuser = %s\npassword = %s\n' \
-	"$MYSQL_USER" "$MYSQL_PASSWORD" "$MYSQL_USER" "$MYSQL_PASSWORD" >/etc/piler/.my.cnf
+# Zugang zur Datenbank für die Werkzeuge von piler (pilerpurge, Skripte):
+# gemeinsames MariaDB (havora-mariadb) auf dem Host, im Pod 169.254.1.3
+printf '[client]\nhost = %s\nport = %s\nuser = %s\npassword = %s\n[mysqldump]\nhost = %s\nport = %s\nuser = %s\npassword = %s\n' \
+	"$MYSQL_HOST" "$MYSQL_PORT" "$MYSQL_USER" "$MYSQL_PASSWORD" \
+	"$MYSQL_HOST" "$MYSQL_PORT" "$MYSQL_USER" "$MYSQL_PASSWORD" >/etc/piler/.my.cnf
 chown piler:piler /etc/piler/.my.cnf
 chmod 0600 /etc/piler/.my.cnf
 
@@ -67,6 +69,8 @@ $WorkDirectory /var/spool/rsyslog
 R
 rm -f /etc/rsyslog.d/50-default.conf
 
+# havora-mariadb läuft beim Dienstnutzer hv-mariadb (keine Abhängigkeit
+# per systemd möglich); apply startet es vorher (requires: mariadb)
 for _ in $(seq 120); do
 	if mysql --defaults-file=/etc/piler/.my.cnf "$MYSQL_DATABASE" -e 'SELECT 1' >/dev/null 2>&1; then
 		break

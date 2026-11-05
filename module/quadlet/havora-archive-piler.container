@@ -6,8 +6,10 @@
 # container/piler-start aus dem Modul statt /start.sh des Images.
 [Unit]
 Description=Havora: Mailarchiv (mailpiler)
-Wants=havora-archive-db.service havora-archive-index.service
-After=havora-archive-db.service havora-archive-index.service
+# Die Datenbank (havora-mariadb) läuft bei einem anderen Dienstnutzer:
+# container/piler-start wartet auf sie
+Wants=havora-archive-index.service
+After=havora-archive-index.service
 ConditionPathIsMountPoint=%h/store
 
 [Container]
@@ -54,7 +56,7 @@ ExecStartPre=mkdir -p %h/etc %h/conf %h/tls %h/spool %h/error %h/stat %h/store/d
 Restart=on-failure
 RestartSec=10s
 TimeoutStartSec=900
-MemoryHigh=640M
+MemoryHigh=512M
 MemoryMax=768M
 
 [Install]
