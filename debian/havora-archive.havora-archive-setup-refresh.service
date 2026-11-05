@@ -1,0 +1,8 @@
+[Unit]
+Description=Havora Workspace: Mailarchiv-Einrichtung nachziehen (CA des DC, Schutz der Datenbank)
+Documentation=man:havora-archive(8)
+ConditionPathIsMountPoint=/srv/hv/archive
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/havora-archive setup --timeout 120

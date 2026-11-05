@@ -1,0 +1,428 @@
+#!/usr/bin/python3 -I
+"""Journal-Brücke von havora-archive: Milter für Stalwart (havora-mail).
+
+Stalwart ruft den Milter in der DATA-Stufe jeder angenommenen Mail auf (SMTP
+von außen, Versand der Nutzer über 587/465, Webmailer über JMAP, Einladungen
+aus dem Kalender), bevor es mit 250 antwortet. Die Brücke bekommt dabei den
+Envelope (MAIL FROM, alle RCPT TO, auch Bcc) und die Mail, wie Stalwart sie
+empfangen hat, und liefert sie per SMTP an piler-smtp im selben Pod
+(127.0.0.1:25) mit genau diesen Envelope-Empfängern; piler legt sie als
+X-Piler-Envelope-To vor die Mail (process_rcpt_to_addresses). Davor zwei
+eigene Kopfzeilen: das Token (security_header von piler) und
+X-Havora-Journal mit Absender, Zeit, Client und Herkunft.
+
+Nimmt piler die Mail nicht an, landet sie im Spool (Datei mit fsync) und
+geht später nach; Stalwart erfährt davon nichts. Nur wenn auch der Spool
+scheitert (Platte voll), antwortet die Brücke mit tempfail: Stalwart weist
+die Mail vorläufig ab (451), der Absender versucht es erneut. So geht keine
+angenommene Mail am Archiv vorbei.
+
+Stalwart (1.0) schickt im Body-Schritt die ganze Mail samt Kopfzeilen
+(raw_message); erkannt am ersten Kopf. Sonst setzt die Brücke die Mail aus
+den Kopfzeilen des Milters und dem Body zusammen und vermerkt das
+(raw=reconstructed).
+
+Socket-Aktivierung (ADR 0028, A2): Das Socket 127.0.0.1:7358 hält systemd
+(havora-archive-journal.socket beim Dienstnutzer hv-archive) im Netz des
+Hosts; Podman reicht es als LISTEN_FDS in den Container. Startet die Brücke
+neu (auto-update, apply), warten neue Verbindungen im Backlog, statt dass
+Stalwart abweist. HAVORA_JOURNAL_LISTEN=systemd verlangt das Socket; fehlt
+es, endet die Brücke mit Fehler (sie wäre sonst nur im Pod erreichbar).
+
+Gesundheit: Die Hauptschleife schreibt alle 10 s state/journal.alive;
+--check prüft, dass die Datei jünger als 60 s ist (der Port lauscht im Netz
+des Hosts und wäre auch bei hängender Brücke erreichbar).
+
+Umgebung: HAVORA_JOURNAL_LISTEN (systemd bzw. 127.0.0.1:7358), HAVORA_JOURNAL_PILER
+(127.0.0.1:25), HAVORA_JOURNAL_TOKEN (Pflicht), HAVORA_JOURNAL_STATE
+(Verzeichnis für journal.json und spool/), HAVORA_JOURNAL_RETRY (Sekunden).
+Aufruf: journal.py [--check]
+"""
+import email.utils
+import json
+import os
+import socket
+import socketserver
+import struct
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+
+LISTEN = os.environ.get("HAVORA_JOURNAL_LISTEN", "127.0.0.1:7358")
+PILER = os.environ.get("HAVORA_JOURNAL_PILER", "127.0.0.1:25")
+STATE = Path(os.environ.get("HAVORA_JOURNAL_STATE", "/havora/state"))
+RETRY = int(os.environ.get("HAVORA_JOURNAL_RETRY", "60"))
+# piler-smtp nimmt höchstens 128 Empfänger je Transaktion (MAX_RCPT_TO);
+# weitere Transaktionen derselben Mail ergänzt piler beim Duplikat um die
+# Envelope-Empfänger
+RCPT_BATCH = 100
+SPOOL = STATE / "spool"
+ALIVE = STATE / "journal.alive"
+ALIVE_EVERY, ALIVE_MAX = 10, 60
+
+# Milter-Befehle (sendmail libmilter, Protokoll 6)
+SMFIC_ABORT, SMFIC_BODY, SMFIC_CONNECT, SMFIC_MACRO = b"A", b"B", b"C", b"D"
+SMFIC_BODYEOB, SMFIC_HELO, SMFIC_HEADER, SMFIC_MAIL = b"E", b"H", b"L", b"M"
+SMFIC_EOH, SMFIC_OPTNEG, SMFIC_QUIT, SMFIC_RCPT = b"N", b"O", b"Q", b"R"
+SMFIC_DATA, SMFIC_UNKNOWN, SMFIC_QUIT_NC = b"T", b"U", b"K"
+SMFIR_CONTINUE, SMFIR_TEMPFAIL = b"c", b"t"
+
+lock = threading.Lock()
+
+
+def log(text):
+    print(text, flush=True)
+
+
+def load_stats():
+    try:
+        return json.loads((STATE / "journal.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+stats = {"archived": 0, "spooled": 0, "failed": 0, "last_archived": None, "last_error": None,
+         "last_error_text": None, "started": None}
+
+
+def save_stats(**changes):
+    with lock:
+        for key, value in changes.items():
+            if key in ("archived", "spooled", "failed"):
+                stats[key] = stats.get(key, 0) + value
+            else:
+                stats[key] = value
+        stats["spool"] = len(list(SPOOL.glob("*.eml"))) if SPOOL.is_dir() else 0
+        tmp = STATE / ".journal.json.tmp"
+        tmp.write_text(json.dumps(stats, indent=1))
+        os.replace(tmp, STATE / "journal.json")
+
+
+def address(arg):
+    """'<a@b>' bzw. 'a@b' → 'a@b'; leerer Absender (Bounce) → ''."""
+    arg = arg.strip()
+    if arg.startswith("<") and ">" in arg:
+        arg = arg[1:arg.index(">")]
+    return arg
+
+
+def cstrings(data):
+    return [p.decode("utf-8", "replace") for p in data.split(b"\0")[:-1]] if data else []
+
+
+def journal_header(envelope, raw_kind):
+    fields = [f"from=<{envelope['from']}>", f"rcpt={len(envelope['rcpt'])}",
+              f"received={email.utils.format_datetime(email.utils.localtime())}",
+              f"raw={raw_kind}"]
+    for key in ("client", "auth", "queue"):
+        if envelope.get(key):
+            fields.append(f"{key}={envelope[key]}")
+    return ("X-Havora-Journal: " + "; ".join(fields)).encode() + b"\r\n"
+
+
+def dot_stuff(data):
+    if data.startswith(b"."):
+        data = b"." + data
+    data = data.replace(b"\r\n.", b"\r\n..")
+    if not data.endswith(b"\r\n"):
+        data += b"\r\n"
+    return data
+
+
+class SmtpError(Exception):
+    pass
+
+
+def smtp_reply(f):
+    lines = []
+    while True:
+        line = f.readline()
+        if not line:
+            raise SmtpError("Verbindung zu piler-smtp getrennt")
+        lines.append(line.decode("utf-8", "replace").rstrip())
+        if line[3:4] != b"-":
+            break
+    return int(lines[-1][:3]), " ".join(lines)
+
+
+def deliver(envelope, message, token):
+    """Mail an piler-smtp; SmtpError bei jedem Fehler."""
+    host, port = PILER.rsplit(":", 1)
+    head = f"X-Havora-Journal-Token: {token}\r\n".encode()
+    payload = dot_stuff(head + message)
+    rcpts = envelope["rcpt"] or ["unbekannt@journal.havora.invalid"]
+    with socket.create_connection((host, int(port)), timeout=60) as s, s.makefile("rb") as f:
+        def cmd(line, ok):
+            s.sendall(line.encode() + b"\r\n")
+            code, text = smtp_reply(f)
+            if code not in ok:
+                raise SmtpError(f"{line.split(':')[0]}: {text}")
+        code, text = smtp_reply(f)
+        if code != 220:
+            raise SmtpError(f"Begrüßung: {text}")
+        cmd("EHLO havora-archive-journal", (250,))
+        for i in range(0, len(rcpts), RCPT_BATCH):
+            cmd(f"MAIL FROM:<{envelope['from']}>", (250,))
+            for rcpt in rcpts[i:i + RCPT_BATCH]:
+                cmd(f"RCPT TO:<{rcpt}>", (250, 251))
+            cmd("DATA", (354,))
+            s.sendall(payload + b".\r\n")
+            code, text = smtp_reply(f)
+            if code != 250:
+                raise SmtpError(f"Ende der Daten: {text}")
+        s.sendall(b"QUIT\r\n")
+
+
+def spool(envelope, message):
+    SPOOL.mkdir(parents=True, exist_ok=True)
+    name = f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex}"
+    for suffix, data in ((".json", json.dumps(envelope).encode()), (".eml", message)):
+        tmp = SPOOL / f".{name}{suffix}"
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, SPOOL / f"{name}{suffix}")
+    fd = os.open(SPOOL, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return name
+
+
+def archive(envelope, message, token):
+    """True: archiviert oder im Spool; False: weder noch (tempfail)."""
+    try:
+        deliver(envelope, message, token)
+        save_stats(archived=1, last_archived=time.time())
+        return True
+    except (OSError, SmtpError) as e:
+        log(f"piler nimmt nicht an ({e}), Mail in den Spool")
+        try:
+            name = spool(envelope, message)
+        except OSError as e2:
+            log(f"FEHLER: Spool gescheitert ({e2}), tempfail an Stalwart")
+            save_stats(failed=1, last_error=time.time(), last_error_text=f"Spool: {e2}")
+            return False
+        save_stats(spooled=1, last_error=time.time(), last_error_text=str(e))
+        log(f"im Spool: {name}")
+        return True
+
+
+def retry_spool(token):
+    """Spool nachliefern (älteste zuerst); bricht beim ersten Fehler ab."""
+    if not SPOOL.is_dir():
+        return
+    for eml in sorted(SPOOL.glob("*.eml")):
+        meta = eml.with_suffix(".json")
+        try:
+            envelope = json.loads(meta.read_text())
+            deliver(envelope, eml.read_bytes(), token)
+        except (OSError, ValueError, SmtpError) as e:
+            log(f"Spool: {eml.name} noch nicht archiviert ({e})")
+            return
+        eml.unlink()
+        meta.unlink(missing_ok=True)
+        save_stats(archived=1, last_archived=time.time())
+        log(f"Spool: {eml.name} archiviert")
+
+
+class Milter(socketserver.StreamRequestHandler):
+    token = None
+
+    def reset(self):
+        self.envelope = {"from": "", "rcpt": [], "client": self.client, "auth": None, "queue": None}
+        self.headers = []
+        self.body = bytearray()
+
+    def send(self, code, data=b""):
+        self.wfile.write(struct.pack("!I", len(data) + 1) + code + data)
+        self.wfile.flush()
+
+    def packets(self):
+        while True:
+            head = self.rfile.read(4)
+            if len(head) < 4:
+                return
+            (length,) = struct.unpack("!I", head)
+            if not 1 <= length <= 64 * 1024 * 1024:
+                raise ValueError(f"Paketlänge {length}")
+            data = self.rfile.read(length)
+            if len(data) < length:
+                return
+            yield data[:1], data[1:]
+
+    def handle(self):
+        self.client = None
+        self.reset()
+        try:
+            for cmd, data in self.packets():
+                if self.command(cmd, data) is False:
+                    return
+        except (OSError, ValueError, struct.error) as e:
+            log(f"Milter-Verbindung: {e}")
+
+    def message(self):
+        body = bytes(self.body)
+        if self.headers:
+            first = self.headers[0][0].encode("utf-8", "replace")
+            if body[:len(first) + 1].lower() == first.lower() + b":":
+                return body, "full"
+        head = b"".join(f"{k}: {v}\r\n".encode("utf-8", "replace") for k, v in self.headers)
+        return head + b"\r\n" + body, "reconstructed"
+
+    def command(self, cmd, data):
+        if cmd == SMFIC_OPTNEG:
+            version = min(struct.unpack("!I", data[:4])[0], 6) if len(data) >= 4 else 6
+            self.send(SMFIC_OPTNEG, struct.pack("!III", version, 0, 0))
+        elif cmd == SMFIC_MACRO:
+            macros = cstrings(data[1:])
+            values = dict(zip(macros[0::2], macros[1::2]))
+            for key, value in values.items():
+                if key in ("{auth_authen}", "auth_authen"):
+                    self.envelope["auth"] = value
+                elif key in ("i", "{i}"):
+                    self.envelope["queue"] = value
+        elif cmd == SMFIC_CONNECT:
+            parts = data.split(b"\0", 1)
+            rest = parts[1] if len(parts) > 1 else b""
+            if len(rest) >= 3:
+                self.client = rest[3:].split(b"\0")[0].decode("utf-8", "replace") or None
+                self.envelope["client"] = self.client
+            self.send(SMFIR_CONTINUE)
+        elif cmd == SMFIC_MAIL:
+            args = cstrings(data)
+            self.envelope["from"] = address(args[0]) if args else ""
+            self.envelope["rcpt"] = []
+            self.send(SMFIR_CONTINUE)
+        elif cmd == SMFIC_RCPT:
+            args = cstrings(data)
+            if args and address(args[0]):
+                self.envelope["rcpt"].append(address(args[0]))
+            self.send(SMFIR_CONTINUE)
+        elif cmd == SMFIC_HEADER:
+            parts = cstrings(data)
+            if len(parts) >= 2:
+                self.headers.append((parts[0], parts[1]))
+            self.send(SMFIR_CONTINUE)
+        elif cmd == SMFIC_BODY:
+            self.body += data
+            self.send(SMFIR_CONTINUE)
+        elif cmd == SMFIC_BODYEOB:
+            if data:
+                self.body += data
+            message, kind = self.message()
+            ok = archive(self.envelope, journal_header(self.envelope, kind) + message, self.token)
+            self.send(SMFIR_CONTINUE if ok else SMFIR_TEMPFAIL)
+            client = self.client
+            self.reset()
+            self.client = client
+        elif cmd == SMFIC_ABORT:
+            client = self.client
+            self.reset()
+            self.client = client
+        elif cmd in (SMFIC_QUIT, SMFIC_QUIT_NC):
+            return False
+        elif cmd in (SMFIC_HELO, SMFIC_DATA, SMFIC_EOH, SMFIC_UNKNOWN):
+            self.send(SMFIR_CONTINUE)
+        else:
+            log(f"unbekannter Milter-Befehl {cmd!r}")
+            self.send(SMFIR_CONTINUE)
+        return True
+
+
+class Server(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    alive = 0.0
+
+    def service_actions(self):
+        # Je Durchlauf von serve_forever: Lebenszeichen für --check
+        now = time.time()
+        if now - self.alive >= ALIVE_EVERY:
+            self.alive = now
+            try:
+                ALIVE.touch()
+            except OSError as e:
+                log(f"Lebenszeichen: {e}")
+
+
+def activated_socket(environ=os.environ, pid=None, fd=3):
+    """Erstes Socket aus der systemd-Socket-Aktivierung (LISTEN_FDS) bzw. None.
+
+    LISTEN_PID fehlt oder nennt diesen Prozess (im Container PID 1).
+    """
+    try:
+        fds = int(environ.get("LISTEN_FDS", "0"))
+    except ValueError:
+        return None
+    listen_pid = environ.get("LISTEN_PID")
+    if fds < 1 or (listen_pid and listen_pid != str(pid or os.getpid())):
+        return None
+    return socket.socket(fileno=fd)
+
+
+def serve(handler=None):
+    """Server am aktivierten Socket bzw. an HAVORA_JOURNAL_LISTEN."""
+    handler = handler or Milter
+    sock = activated_socket()
+    if sock is not None:
+        server = Server(sock.getsockname()[:2], handler, bind_and_activate=False)
+        server.socket.close()
+        server.socket = sock
+        return server, "Socket von systemd (LISTEN_FDS) auf {}:{}".format(*sock.getsockname()[:2])
+    if LISTEN == "systemd":
+        raise RuntimeError("HAVORA_JOURNAL_LISTEN=systemd, aber kein Socket (LISTEN_FDS): "
+                           "havora-archive-journal.socket beim Dienstnutzer aktiv?")
+    host, port = LISTEN.rsplit(":", 1)
+    return Server((host, int(port)), handler), LISTEN
+
+
+def check(now=None):
+    try:
+        age = (now or time.time()) - ALIVE.stat().st_mtime
+    except OSError:
+        print("kein Lebenszeichen (journal.alive)")
+        return 1
+    if age > ALIVE_MAX:
+        print(f"Lebenszeichen vor {int(age)} s")
+        return 1
+    return 0
+
+
+def main():
+    if sys.argv[1:] == ["--check"]:
+        return check()
+    token = os.environ.get("HAVORA_JOURNAL_TOKEN")
+    if not token:
+        log("HAVORA_JOURNAL_TOKEN fehlt")
+        return 2
+    STATE.mkdir(parents=True, exist_ok=True)
+    stats.update({k: v for k, v in load_stats().items() if k in stats})
+    save_stats(started=time.time())
+    Milter.token = token
+
+    def retry_loop():
+        while True:
+            try:
+                retry_spool(token)
+            except Exception as e:  # noqa: BLE001 – der Faden darf nicht sterben
+                log(f"Spool: {e}")
+            time.sleep(RETRY)
+
+    try:
+        server, where = serve()
+    except (RuntimeError, OSError) as e:
+        log(str(e))
+        return 2
+    threading.Thread(target=retry_loop, daemon=True).start()
+    with server:
+        log(f"Journal-Brücke: {where}, Archiv {PILER}")
+        server.serve_forever()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

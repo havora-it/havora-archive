@@ -1,0 +1,28 @@
+Source: havora-archive
+Section: admin
+Priority: optional
+Maintainer: Thorsten Spille <thorsten.spille@gmail.com>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.7.2
+Homepage: https://code.bashclub.org/freehold-office/freehold-archive
+Vcs-Git: https://code.bashclub.org/freehold-office/freehold-archive.git
+Vcs-Browser: https://code.bashclub.org/freehold-office/freehold-archive
+Rules-Requires-Root: no
+
+Package: havora-archive
+Architecture: all
+Depends: havora-core (>= 0.58.0), havora-host (>= 0.5.0), havora-identity (>= 0.9.0), havora-mariadb (>= 0.3.0), havora-proxy (>= 0.4.0), podman, python3, ${misc:Depends}
+Description: Havora Workspace – Mailarchiv (mailpiler)
+ Mailarchiv auf Basis von mailpiler (Community Edition), rootless im Pod
+ des Dienstnutzers hv-archive (mailpiler, Manticore, Journal-Brücke) unter
+ archive.<domain>, Datenbank im gemeinsamen MariaDB (havora-mariadb).
+ Unterstützt die GoBD technisch; keine Konformitätszusage.
+ .
+ Modul archive für havora (Basismodul, kommt mit havora-mail): Jede Mail,
+ die Stalwart annimmt, kommt über einen Milter samt Envelope (auch Bcc) ins
+ Archiv; ohne Archiv in einen Spool, notfalls weist Stalwart vorläufig ab.
+ Mails verschlüsselt mit SHA-256, Aufbewahrung bis Ende des Kalenderjahres
+ plus Frist (Trigger der Datenbank, kein Löschen vorher), Legal Hold,
+ wöchentliche Prüfung der Integrität, Export für die Betriebsprüfung (ZIP
+ mit EML, Index und Prüfsummen). Anmeldung nur per SSO über Authelia
+ (2FA), Prüfer und Verwaltung über AD-Gruppen.

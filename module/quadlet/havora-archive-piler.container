@@ -1,0 +1,66 @@
+# Mailarchiv auf Basis von mailpiler (Community Edition) im Pod
+# havora-archive: piler-smtp nimmt die Journal-Kopien an (25 im Pod, auf
+# dem Host 127.0.0.1:12525), piler speichert sie verschlüsselt und
+# komprimiert mit SHA-256 im Store (Dataset archive/store), nginx und
+# php-fpm liefern das WebUI (80 im Pod, 127.0.0.1:18090). Start mit
+# container/piler-start aus dem Modul statt /start.sh des Images.
+[Unit]
+Description=Havora: Mailarchiv (mailpiler)
+# Schema und Trigger vorher mit dem Eigentümer der Datenbank
+# (havora-archive-schema, Einmal-Container); mailpiler selbst nur mit dem
+# Laufzeitkonto. Die Datenbank (havora-mariadb) läuft bei einem anderen
+# Dienstnutzer: havora-archive-schema wartet auf sie
+Requires=havora-archive-schema.service
+Wants=havora-archive-index.service
+After=havora-archive-schema.service havora-archive-index.service
+ConditionPathIsMountPoint=%h/store
+
+[Container]
+Image=registry.havora-it.de/havora-archive/piler:1.4
+ContainerName=havora-archive-piler
+Pod=havora-archive.pod
+HostName=archive
+Volume=%h/etc:/etc/piler
+Volume=%h/conf:/havora/conf:ro
+Volume=%h/tls:/havora/tls:ro
+# Daten in einem Unterverzeichnis des Datasets: havora apply setzt die
+# Wurzel jedes Datasets auf hv-archive 0750, der Dienst im Container läuft
+# unter einer anderen UID
+Volume=%h/store/data:/var/piler/store
+Volume=%h/spool:/var/piler/tmp
+Volume=%h/error:/var/piler/error
+Volume=%h/stat:/var/piler/stat
+Volume=%h/export/data:/var/piler/export
+Volume=/usr/share/havora/modules/archive/container:/havora/bin:ro
+Entrypoint=/havora/bin/piler-start
+EnvironmentFile=%h/conf/piler.env
+Environment=TZ={{ config.customer.timezone }}
+# Mehrere Dienste im Container (cron, php-fpm, nginx, piler): root startet
+# sie und wechselt zu piler bzw. www-data
+DropCapability=all
+AddCapability=CHOWN DAC_OVERRIDE FOWNER SETUID SETGID KILL NET_BIND_SERVICE
+# Ohne NoNewPrivileges: Das WebUI (www-data) liest Mails mit pilerget und
+# pileraget, die setuid piler sind (piler.key und piler.conf nur für piler);
+# mit NoNewPrivileges könnte niemand Mails im WebUI öffnen (im E2E gesehen)
+RunInit=true
+LogDriver=journald
+LogOpt=tag=piler
+HealthCmd=sh -c 'pgrep -x piler >/dev/null && pgrep -x piler-smtp >/dev/null && curl -fsS -o /dev/null http://127.0.0.1/ok.txt && curl -fsS -o /dev/null smtp://127.0.0.1/'
+HealthInterval=30s
+HealthTimeout=10s
+HealthStartPeriod=180s
+HealthRetries=3
+Notify=healthy
+HealthOnFailure=kill
+AutoUpdate=registry
+
+[Service]
+ExecStartPre=mkdir -p %h/etc %h/conf %h/tls %h/spool %h/error %h/stat %h/store/data %h/export/data
+Restart=on-failure
+RestartSec=10s
+TimeoutStartSec=900
+MemoryHigh=512M
+MemoryMax=768M
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,51 @@
+# Volltextindex von mailpiler: Manticore Search (Echtzeit-Indizes) im Pod
+# havora-archive, nur 127.0.0.1 im Pod (9306/9307 MySQL-Protokoll).
+# Neu aufbaubar aus der Datenbank und dem Store (pilerimport/reindex), die
+# Mails selbst liegen nicht hier.
+[Unit]
+Description=Havora: Mailarchiv-Suchindex (Manticore)
+After=network-online.target
+ConditionPathIsMountPoint=%h/index
+
+[Container]
+Image=registry.havora-it.de/havora-archive/manticore:25.0
+ContainerName=havora-archive-index
+Pod=havora-archive.pod
+# Daten in einem Unterverzeichnis des Datasets: havora apply setzt die
+# Wurzel jedes Datasets auf hv-archive 0750, der Dienst im Container läuft
+# unter einer anderen UID
+Volume=%h/index/data:/var/lib/manticore
+Volume=%h/conf/manticore.conf:/etc/manticoresearch/manticore.conf:ro
+Environment=TZ={{ config.customer.timezone }}
+# Ohne Telemetrie und ohne Buddy (Zusatzdienst, braucht Netz)
+Environment=TELEMETRY=0
+Environment=EXTRA=0
+# Direkt als manticore (999 im Image): Der Entrypoint würde als root sonst
+# die nur lesbar eingebundene Konfiguration umschreiben wollen. Nicht
+# read-only: der Entrypoint legt Links unter /etc/ssl an
+User=999
+Group=999
+DropCapability=all
+NoNewPrivileges=true
+LogDriver=journald
+HealthCmd=sh -c 'mysql -h 127.0.0.1 -P 9306 -e "SHOW TABLES" >/dev/null'
+HealthInterval=30s
+HealthTimeout=10s
+HealthStartPeriod=120s
+HealthRetries=3
+Notify=healthy
+HealthOnFailure=kill
+AutoUpdate=registry
+
+[Service]
+# Index-Verzeichnis gehört manticore (999 im Container)
+ExecStartPre=mkdir -p %h/index/data
+ExecStartPre=podman unshare chown 999:999 %h/index/data
+Restart=on-failure
+RestartSec=10s
+TimeoutStartSec=600
+MemoryHigh=384M
+MemoryMax=768M
+
+[Install]
+WantedBy=default.target

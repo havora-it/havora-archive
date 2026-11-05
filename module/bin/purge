@@ -1,0 +1,5 @@
+#!/bin/sh
+# hooks.purge (havora module purge, havora-core >= 0.50.0): AD-Gruppen der
+# Rollen und Zustand unter /var/lib/havora-archive entfernen. Datasets,
+# Nutzer und Secrets löscht havora selbst.
+exec /usr/sbin/havora-archive purge-hook </dev/null

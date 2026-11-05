@@ -1,0 +1,78 @@
+{#- piler.conf für havora-archive-piler (Format: piler.conf.dist des Images
+    1.4.9, nur Abweichungen kommentiert). Kopiert von container/piler-start
+    nach /etc/piler (0600 piler). -#}
+{%- set a = config.archive -%}
+{%- set db = database('piler') -%}
+; Von havora verwaltet (Modul archive) – nicht von Hand ändern.
+archive_address=
+; GoBD Vollständigkeit: auch Mails ohne Message-ID archivieren (Vorgabe 0
+; verwirft sie)
+archive_emails_not_having_message_id=1
+archive_only_mydomains=0
+backlog=20
+check_for_client_timeout_interval=20
+cipher_list=ECDH+AESGCM:DH+AESGCM:ECDH+AES256:DH+AES256:ECDH+AES128:DH+AES:RSA+AESGCM:RSA+AES:!aNULL:!MD5:!DSS
+; Untergrenze: Die Frist endet erst mit dem Ende des Kalenderjahres
+; (§ 147 Abs. 4 AO), das setzt der Trigger der Datenbank (havora-archive
+; setup) auf den 1. Januar des Jahres <Eingang> + {{ a.retention_years }} + 1
+default_retention_days={{ a.retention_years * 365 }}
+enable_chunking=0
+enable_cjk=0
+enable_folders=0
+encrypt_messages=1
+extra_to_field=X-Envelope-To:
+extract_attachments=1
+helper_timeout=20
+; Envelope-Empfänger mit dieser Domain zählen nicht (keine echte Domain)
+hostid=journal.havora.invalid
+listen_addr=0.0.0.0
+listen_port=25
+max_connections=64
+max_header_size=262144
+max_message_size={{ a.max_message_size_mb * 1000000 }}
+max_requests_per_child=10000
+max_smtp_memory=500000000
+memcached_servers=127.0.0.1
+memcached_to_db_interval=900
+memcached_ttl=86400
+; GoBD Vollständigkeit: auch sehr kleine Mails (Vorgabe 100 Byte)
+min_message_size=1
+min_word_len=1
+mmap_dedup_test=0
+mysql_connect_timeout=2
+mysqlcharset=utf8mb4
+mysqldb={{ db.name }}
+mysqlhost=169.254.1.3
+mysqlport={{ db.port }}
+mysqlpwd={{ db.runtime_password }}
+mysqlsocket=
+mysqluser={{ db.runtime_user }}
+number_of_worker_processes=2
+pemfile=/etc/piler/piler.pem
+pidfile=/var/piler/run/piler.pid
+piler_header_field=X-piler-id:
+; Envelope-Empfänger (auch Bcc) als X-Piler-Envelope-To vor die Mail
+process_rcpt_to_addresses=1
+queuedir=/var/piler/store
+recipient_delimiter=+
+rtindex=1
+; Nur Mail von der Journal-Brücke (havora-archive journal): erste
+; Kopfzeile mit diesem Token, sonst verwirft piler die Mail
+security_header=X-Havora-Journal-Token: {{ secret('archive_journal') }}
+server_id=0
+smtp_access_list=0
+smtp_timeout=60
+spam_header_line=
+sphxdb=piler1
+sphxhost=127.0.0.1
+sphxport=9306
+syslog_recipients=0
+; Nur Loopback im Pod, kein STARTTLS
+tls_enable=0
+tls_min_version=TLSv1.2
+tweak_sent_time_offset=0
+update_counters_to_memcached=0
+username=piler
+verbosity={{ 3 if a.log_level == 'debug' else 1 }}
+verifyssl=1
+workdir=/var/piler/tmp

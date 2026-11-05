@@ -1,0 +1,204 @@
+"""sbin/havora-archive: SQL der Aufbewahrung, Argumente."""
+import importlib.machinery
+import importlib.util
+from pathlib import Path
+
+import pytest
+
+PATH = Path(__file__).resolve().parent.parent / "sbin" / "havora-archive"
+loader = importlib.machinery.SourceFileLoader("havora_archive", str(PATH))
+spec = importlib.util.spec_from_loader("havora_archive", loader)
+cli = importlib.util.module_from_spec(spec)
+loader.exec_module(cli)
+
+SCHEMA_PATH = Path(__file__).resolve().parent.parent / "module" / "container" / "schema"
+loader = importlib.machinery.SourceFileLoader("havora_archive_schema", str(SCHEMA_PATH))
+spec = importlib.util.spec_from_loader("havora_archive_schema", loader)
+schema = importlib.util.module_from_spec(spec)
+loader.exec_module(schema)
+
+
+def test_retention_sql_end_of_year():
+    text = schema.retention_sql(10)
+    assert text.count("CREATE TRIGGER") == 5
+    for name in ("havora_retention_insert", "havora_retention_update", "havora_retention_delete",
+                 "havora_rcpt_delete", "havora_attachment_delete"):
+        assert f"DROP TRIGGER IF EXISTS {name};" in text and f"CREATE TRIGGER {name} " in text
+    assert "MAKEDATE(YEAR(FROM_UNIXTIME(NEW.arrived)) + 10 + 1, 1)" in text
+    assert "MAKEDATE(YEAR(FROM_UNIXTIME(OLD.arrived)) + 10 + 1, 1)" in text
+    assert "{" not in text and "}" not in text
+    assert "MAKEDATE(YEAR(FROM_UNIXTIME(arrived)) + 6 + 1, 1)" in schema.retention_sql(6)
+    assert text.strip().endswith(";")
+
+
+def test_triggers_current():
+    body = {n: "BEGIN END" for n in schema.TRIGGERS}
+    body["havora_retention_insert"] = ("BEGIN   SET NEW.retained = GREATEST(NEW.retained, UNIX_TIMESTAMP("
+                                       "MAKEDATE(YEAR(FROM_UNIXTIME(NEW.arrived)) + 10 + 1, 1))); END")
+    assert schema.triggers_current(body, 10)
+    assert not schema.triggers_current(body, 11)
+    assert not schema.triggers_current({k: v for k, v in body.items() if k != "havora_rcpt_delete"}, 10)
+    assert not schema.triggers_current({}, 10)
+
+
+def test_upgrades_pending(tmp_path):
+    assert schema.upgrades_pending(set(), tmp_path / "fehlt") == []
+    for name in ("002-b.sql", "001-a.sql", "notiz.txt"):
+        (tmp_path / name).write_text("SELECT 1;")
+    assert [p.name for p in schema.upgrades_pending(set(), tmp_path)] == ["001-a.sql", "002-b.sql"]
+    assert [p.name for p in schema.upgrades_pending({"001-a.sql"}, tmp_path)] == ["002-b.sql"]
+
+
+def test_sql_runtime_account_by_default(monkeypatch):
+    """Ohne owner: Laufzeitkonto von mailpiler (.my.cnf im Container), kein Passwort im Spiel."""
+    calls = []
+
+    class Done:
+        returncode, stdout, stderr = 0, b"1\n", b""
+
+    def podman(*args, **kw):
+        calls.append((args, kw))
+        return Done()
+
+    monkeypatch.setattr(cli, "podman", podman)
+    monkeypatch.setattr(cli, "DB_CONF", Path("/gibt/es/nicht"))
+    assert cli.sql("SELECT 1;") == "1\n"
+    args, kw = calls[0]
+    assert args[:3] == ("exec", "-i", "havora-archive-piler") and "--defaults-file=/etc/piler/.my.cnf" in args[-1]
+    assert "env" not in kw
+
+
+def test_sql_as_owner_password_not_on_command_line(tmp_path, monkeypatch):
+    conf = tmp_path / "schema.env"
+    conf.write_text("# Kommentar\nMYSQL_HOST=169.254.1.3\nMYSQL_USER=piler\nMYSQL_PASSWORD=Geheim123\n"
+                    "MYSQL_DATABASE=piler\nARCHIVE_RETENTION_YEARS=10\n")
+    monkeypatch.setattr(cli, "DB_CONF", conf)
+    calls = []
+
+    class Done:
+        returncode, stdout, stderr = 0, b"1\n", b""
+
+    def podman(*args, **kw):
+        calls.append((args, kw))
+        return Done()
+
+    monkeypatch.setattr(cli, "podman", podman)
+    assert cli.sql("SELECT 1;", owner=True) == "1\n"
+    args, kw = calls[0]
+    assert "Geheim123" not in " ".join(args)
+    assert args[:5] == ("exec", "-i", "-e", "MYSQL_PWD", "havora-archive-piler")
+    assert args[args.index("-h") + 1] == "169.254.1.3" and args[args.index("-u") + 1] == "piler"
+    assert kw["env"] == {"MYSQL_PWD": "Geheim123"} and kw["input"] == b"SELECT 1;"
+
+
+def test_no_grants_or_triggers_in_setup():
+    """Rechte vergibt havora-mariadb, Trigger legt havora-archive-schema an, nicht setup."""
+    assert not hasattr(cli, "GRANTS") and not hasattr(cli, "retention_sql")
+
+
+class Done:
+    def __init__(self, rc, stdout="", stderr=""):
+        self.returncode, self.stdout, self.stderr = rc, stdout, stderr
+
+
+def fake_dc(groups):
+    """samba-tool group show/add/delete und ldbmodify gegen ein dict
+    {Gruppe: adminDescription oder None}."""
+    calls = []
+
+    def samba(*args, check=True, input=None):
+        calls.append((args, input))
+        if args[:3] == ("samba-tool", "group", "show"):
+            if args[3] not in groups:
+                return Done(255, stderr="Unable to find group")
+            # lange DN wie im LDIF umgebrochen
+            out = f"dn: CN={args[3]},CN=Users,DC=ad,DC=sehr-lange-domain-fuer-den-umbruch,DC=\n de\n"
+            if groups[args[3]]:
+                out += f"adminDescription: {groups[args[3]]}\n"
+            return Done(0, out)
+        if args[:3] == ("samba-tool", "group", "add"):
+            groups[args[3]] = None
+        if args[:3] == ("samba-tool", "group", "delete"):
+            groups.pop(args[3], None)
+        if args[0] == "ldbmodify":
+            group = input.split(",")[0].removeprefix("dn: CN=")
+            groups[group] = input.rsplit("adminDescription: ", 1)[1].strip()
+        return Done(0)
+    return samba, calls
+
+
+def test_ensure_groups_marks_own_groups_only(monkeypatch):
+    groups = {"havora-archive-admins": "vom Kunden"}
+    samba, calls = fake_dc(groups)
+    monkeypatch.setattr(cli, "samba", samba)
+    created = cli.ensure_groups({"auditor_group": "havora-archive-auditors", "admin_group": "havora-archive-admins"})
+    assert created == ["havora-archive-auditors"]
+    assert groups == {"havora-archive-admins": "vom Kunden", "havora-archive-auditors": "havora-archive"}
+    ldif = [i for a, i in calls if a[0] == "ldbmodify"][0]
+    assert ldif.startswith("dn: CN=havora-archive-auditors,CN=Users,DC=ad,DC=sehr-lange-domain-fuer-den-umbruch,"
+                           "DC=de\nchangetype: modify\n")
+    # zweiter Lauf: nichts mehr anzulegen
+    assert cli.ensure_groups({"auditor_group": "havora-archive-auditors",
+                              "admin_group": "havora-archive-admins"}) == []
+
+
+def test_retention_check(monkeypatch, tmp_path, capsys):
+    answers = {}
+    monkeypatch.setattr(cli, "rows", lambda q: answers["legal" if "legal_hold" in q else "meta"])
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    answers.update(meta=[["0", "0"]], legal=[["0"]])
+    assert cli.cmd_retention_check(None) == 0
+    answers.update(meta=[["3", "2082758400"]], legal=[["0"]])
+    assert cli.cmd_retention_check(None) == 1
+    assert "3 Mails in der Frist, die späteste bis 2035-12-31" in capsys.readouterr().out
+    answers.update(meta=[["0", "0"]], legal=[["2"]])
+    assert cli.cmd_retention_check(None) == 1
+    assert "Legal Hold für 2 Adressen" in capsys.readouterr().out
+
+
+def test_retention_check_without_database(monkeypatch, tmp_path, capsys):
+    def fail(q):
+        raise cli.Fail("Container läuft nicht")
+
+    monkeypatch.setattr(cli, "rows", fail)
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    # leerer Store: nichts aufzubewahren
+    (tmp_path / "store" / "data").mkdir(parents=True)
+    assert cli.cmd_retention_check(None) == 0
+    mail = tmp_path / "store" / "data" / "00" / "abc" / "4000000000.m"
+    mail.parent.mkdir(parents=True)
+    mail.write_bytes(b"x")
+    assert cli.cmd_retention_check(None) == 1
+    assert "Frist nicht prüfbar" in capsys.readouterr().out
+
+
+def test_purge_hook(monkeypatch, tmp_path, capsys):
+    conf = tmp_path / "archive.json"
+    conf.write_text('{"auditor_group": "havora-archive-auditors", "admin_group": "pruefer-kunde", '
+                    '"other": 1}')
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "setup.json").write_text("{}")
+    monkeypatch.setattr(cli, "CONF", conf)
+    monkeypatch.setattr(cli, "STATE", state)
+    groups = {"havora-archive-auditors": "havora-archive", "pruefer-kunde": None}
+    samba, calls = fake_dc(groups)
+    monkeypatch.setattr(cli, "samba", samba)
+    assert cli.cmd_purge_hook(None) == 0
+    # nur die selbst angelegte Gruppe weg, die des Kunden bleibt (Hinweis)
+    assert groups == {"pruefer-kunde": None}
+    assert not state.exists()
+    out = capsys.readouterr().out
+    assert "piler.key" in out and "pruefer-kunde nicht von havora angelegt" in out
+
+
+@pytest.mark.parametrize("address, ok", [("anna@muster.de", True), ("x'; DROP TABLE metadata; --@a", False),
+                                         ("ohne-at", False), ('a"b@c', False)])
+def test_address_check(address, ok):
+    assert bool(cli.ADDRESS.match(address)) is ok
+
+
+def test_root_required(capsys, monkeypatch):
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 1000)
+    assert cli.main(["info"]) == 1
+    assert "nur als root" in capsys.readouterr().err

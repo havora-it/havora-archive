@@ -1,0 +1,160 @@
+#!/usr/bin/python3 -I
+"""Schema der Datenbank piler (Einmal-Container havora-archive-schema).
+
+Läuft vor jedem Start von havora-archive-piler (Requires=) mit dem
+Eigentümer der Datenbank (alle Rechte auf piler.*, Passwort aus
+schema/schema.env im Home, das der Container von piler nicht einhängt).
+mailpiler selbst arbeitet mit dem Laufzeitkonto ohne DROP, ALTER,
+TRIGGER, CREATE und INDEX (havora-mariadb, runtime_account).
+
+Idempotent, legt nur an, was fehlt:
+1. Schema von mailpiler (/usr/share/piler/db-mysql.sql), wenn die Tabelle
+   metadata fehlt (erster Start).
+2. Schemaänderungen neuer mailpiler-Versionen: Dateien
+   /havora/bin/schema.d/<nnn>-<name>.sql aus havora-archive, je Datei
+   einmal, vermerkt in der Tabelle havora_schema.
+3. Trigger der Aufbewahrung (havora_*), wenn einer fehlt oder die Frist
+   (ARCHIVE_RETENTION_YEARS) sich geändert hat; dann auch die Frist aller
+   vorhandenen Mails anheben (nie senken).
+"""
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+SCHEMA = Path("/usr/share/piler/db-mysql.sql")
+UPGRADES = Path(os.environ.get("ARCHIVE_SCHEMA_UPGRADES", "/havora/bin/schema.d"))
+TRIGGERS = ("havora_retention_insert", "havora_retention_update", "havora_retention_delete",
+            "havora_rcpt_delete", "havora_attachment_delete")
+
+
+def log(text):
+    print(f"havora-archive-schema: {text}", flush=True)
+
+
+def retention_sql(years):
+    """Trigger: Aufbewahrung bis Ende des Kalenderjahres + years (§ 147 Abs. 4
+    AO), kein Löschen vor Ablauf, Metadaten (Prüfsummen, Eingang) fest."""
+    floor = f"UNIX_TIMESTAMP(MAKEDATE(YEAR(FROM_UNIXTIME({{arrived}})) + {int(years)} + 1, 1))"
+    running = "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'havora: Aufbewahrungsfrist laeuft noch'"
+    drops = "".join(f"DROP TRIGGER IF EXISTS {name};\n" for name in TRIGGERS)
+    return drops + f"""DELIMITER //
+CREATE TRIGGER havora_retention_insert BEFORE INSERT ON metadata FOR EACH ROW
+BEGIN
+  SET NEW.retained = GREATEST(NEW.retained, {floor.format(arrived='NEW.arrived')});
+END//
+CREATE TRIGGER havora_retention_update BEFORE UPDATE ON metadata FOR EACH ROW
+BEGIN
+  IF NEW.arrived <> OLD.arrived OR NEW.digest <> OLD.digest OR NEW.bodydigest <> OLD.bodydigest
+     OR NEW.piler_id <> OLD.piler_id OR NEW.message_id <> OLD.message_id THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'havora: Metadaten archivierter Mails sind unveraenderbar';
+  END IF;
+  SET NEW.retained = GREATEST(NEW.retained, {floor.format(arrived='OLD.arrived')});
+  IF NEW.deleted <> 0 AND OLD.deleted = 0 AND NEW.retained > UNIX_TIMESTAMP() THEN
+    {running};
+  END IF;
+END//
+CREATE TRIGGER havora_retention_delete BEFORE DELETE ON metadata FOR EACH ROW
+BEGIN
+  IF OLD.retained > UNIX_TIMESTAMP() THEN
+    {running};
+  END IF;
+END//
+CREATE TRIGGER havora_rcpt_delete BEFORE DELETE ON rcpt FOR EACH ROW
+BEGIN
+  IF EXISTS (SELECT 1 FROM metadata WHERE id = OLD.id AND retained > UNIX_TIMESTAMP()) THEN
+    {running};
+  END IF;
+END//
+CREATE TRIGGER havora_attachment_delete BEFORE DELETE ON attachment FOR EACH ROW
+BEGIN
+  IF EXISTS (SELECT 1 FROM metadata WHERE piler_id = OLD.piler_id AND retained > UNIX_TIMESTAMP()) THEN
+    {running};
+  END IF;
+END//
+DELIMITER ;
+UPDATE metadata SET retained = GREATEST(retained, {floor.format(arrived='arrived')});
+"""
+
+
+def triggers_current(found, years):
+    """found: {Name: Rumpf}. Aktuell, wenn alle Trigger da sind und der
+    Einfüge-Trigger die Frist years enthält."""
+    if set(TRIGGERS) - set(found):
+        return False
+    return f"+ {int(years)} + 1, 1)" in found["havora_retention_insert"]
+
+
+def upgrades_pending(applied, directory=UPGRADES):
+    """Dateien <nnn>-<name>.sql in Namensreihenfolge, die noch nicht in
+    havora_schema stehen."""
+    if not directory.is_dir():
+        return []
+    return [p for p in sorted(directory.glob("*.sql")) if p.name not in applied]
+
+
+class Db:
+    def __init__(self, env):
+        self.env = env
+        self.base = ["mysql", "-h", env["MYSQL_HOST"], "-P", env.get("MYSQL_PORT", "3306"),
+                     "-u", env["MYSQL_USER"], "-N", "-B", env.get("MYSQL_DATABASE", "piler")]
+
+    def run(self, statements, check=True):
+        # Passwort per Umgebung, nicht auf der Kommandozeile
+        done = subprocess.run(self.base, input=statements, capture_output=True, text=True,
+                              env=dict(os.environ, MYSQL_PWD=self.env["MYSQL_PASSWORD"]))
+        if check and done.returncode != 0:
+            raise RuntimeError(done.stderr.strip()[-500:])
+        return done
+
+    def rows(self, statements):
+        return [line.split("\t") for line in self.run(statements).stdout.splitlines() if line]
+
+
+def wait(db, timeout):
+    end = time.time() + timeout
+    while True:
+        done = db.run("SELECT 1;", check=False)
+        if done.returncode == 0:
+            return
+        if time.time() > end:
+            raise RuntimeError(f"Datenbank nicht erreichbar nach {timeout} s: {done.stderr.strip()[-300:]}")
+        time.sleep(2)
+
+
+def main():
+    env = os.environ
+    years = int(env["ARCHIVE_RETENTION_YEARS"])
+    db = Db(env)
+    # havora-mariadb läuft beim Dienstnutzer hv-mariadb (keine Abhängigkeit
+    # per systemd möglich); apply startet es vorher (requires: mariadb)
+    wait(db, int(env.get("ARCHIVE_DB_WAIT", "240")))
+    tables = {r[0] for r in db.rows("SHOW TABLES;")}
+    if "metadata" not in tables:
+        log("lege das Schema von mailpiler an (erster Start)")
+        db.run(SCHEMA.read_text())
+    db.run("CREATE TABLE IF NOT EXISTS havora_schema (name VARCHAR(255) NOT NULL PRIMARY KEY, "
+           "applied INT UNSIGNED NOT NULL) ENGINE=InnoDB;")
+    applied = {r[0] for r in db.rows("SELECT name FROM havora_schema;")}
+    for path in upgrades_pending(applied):
+        log(f"Schemaänderung {path.name}")
+        db.run(path.read_text())
+        db.run(f"INSERT INTO havora_schema (name, applied) VALUES ('{path.name}', UNIX_TIMESTAMP());")
+    found = {r[0]: r[1] for r in db.rows(
+        "SELECT TRIGGER_NAME, REPLACE(REPLACE(ACTION_STATEMENT, '\\n', ' '), '\\t', ' ') "
+        "FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME LIKE 'havora\\_%';")}
+    if not triggers_current(found, years):
+        log(f"Trigger der Aufbewahrung ({years} Jahre ab Jahresende) anlegen")
+        db.run(retention_sql(years))
+    else:
+        log(f"Schema und Trigger vorhanden ({years} Jahre)")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (RuntimeError, OSError, KeyError, ValueError) as e:
+        print(f"havora-archive-schema: {e}", file=sys.stderr)
+        sys.exit(1)

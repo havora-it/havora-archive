@@ -1,0 +1,101 @@
+#!/bin/bash
+# Start des Containers havora-archive-piler (statt /start.sh des Images).
+#
+# Das Upstream-Skript schreibt bei jedem Start in piler.conf (sed) und
+# setzt Eigentümer und Rechte; havora apply sähe darin jedes Mal eine
+# Abweichung. Hier dagegen: Die Konfiguration rendert havora apply nach
+# /havora/conf (nur lesen), dieses Skript kopiert sie mit den Rechten, die
+# die Dienste im Container brauchen, nach /etc/piler. Schlüssel (piler.key)
+# und Zertifikat entstehen einmal und bleiben in /etc/piler (Dataset
+# archive, repliziert). Danach Warten auf das Schema (legt
+# havora-archive-schema an), cron, php-fpm, nginx, rsyslog (ins Journal) und piler.
+set -euo pipefail
+
+conf=/havora/conf
+log() { echo "havora-archive: $*"; }
+
+# Verzeichnisse auf den Datasets bzw. im Home: gehören piler (UID 1000 im
+# Image); nur die oberste Ebene, neue Dateien legt piler selbst an
+for d in /var/piler/store /var/piler/tmp /var/piler/error /var/piler/stat /var/piler/export; do
+	mkdir -p "$d"
+	chown piler:piler "$d"
+done
+chmod 0700 /var/piler/store /var/piler/export
+chmod 0711 /var/piler/tmp /var/piler/error
+
+install -o piler -g piler -m 0600 "$conf/piler.conf" /etc/piler/piler.conf
+install -o root -g www-data -m 0640 "$conf/config-site.php" /etc/piler/config-site.php
+install -o root -g root -m 0644 "$conf/manticore.conf" /etc/piler/manticore.conf
+install -o root -g root -m 0644 "$conf/piler-nginx.conf" /etc/piler/piler-nginx.conf
+install -o root -g root -m 0644 "$conf/ldap.conf" /etc/ldap/ldap.conf
+touch /etc/piler/MANTICORE
+
+# Schlüssel der Nachrichten (verschlüsselt und komprimiert im Store): nur
+# einmal erzeugen; ohne ihn ist das Archiv nicht lesbar
+if [ ! -s /etc/piler/piler.key ]; then
+	log "erzeuge piler.key"
+	dd if=/dev/urandom bs=56 count=1 of=/etc/piler/piler.key 2>/dev/null
+fi
+[ "$(stat -c %s /etc/piler/piler.key)" -eq 56 ] || { echo "piler.key hat nicht 56 Byte" >&2; exit 1; }
+chown piler:piler /etc/piler/piler.key
+chmod 0600 /etc/piler/piler.key
+
+# piler-smtp braucht die Datei auch ohne STARTTLS (tls_enable=0, nur
+# Loopback); selbst signiert, nie nach außen
+if [ ! -s /etc/piler/piler.pem ]; then
+	tmp=$(mktemp)
+	openssl req -new -newkey rsa:2048 -days 3650 -nodes -x509 -subj "/CN=havora-archive-piler" \
+		-keyout /etc/piler/piler.pem -out "$tmp" 2>/dev/null
+	cat "$tmp" >>/etc/piler/piler.pem
+	rm -f "$tmp"
+fi
+chown piler:piler /etc/piler/piler.pem
+chmod 0600 /etc/piler/piler.pem
+
+# Zugang zur Datenbank für die Werkzeuge von piler (pilerpurge, Skripte):
+# gemeinsames MariaDB (havora-mariadb) auf dem Host, im Pod 169.254.1.3
+printf '[client]\nhost = %s\nport = %s\nuser = %s\npassword = %s\n[mysqldump]\nhost = %s\nport = %s\nuser = %s\npassword = %s\n' \
+	"$MYSQL_HOST" "$MYSQL_PORT" "$MYSQL_USER" "$MYSQL_PASSWORD" \
+	"$MYSQL_HOST" "$MYSQL_PORT" "$MYSQL_USER" "$MYSQL_PASSWORD" >/etc/piler/.my.cnf
+chown piler:piler /etc/piler/.my.cnf
+chmod 0600 /etc/piler/.my.cnf
+
+# Protokoll: alles von rsyslog auf die Standardausgabe (journald, havora
+# logs archive-piler) statt in Dateien im Container
+cat >/etc/rsyslog.conf <<'R'
+module(load="imuxsock")
+$WorkDirectory /var/spool/rsyslog
+*.* action(type="omfile" file="/dev/stdout")
+R
+rm -f /etc/rsyslog.d/50-default.conf
+
+# Schema und Trigger legt havora-archive-schema vorher mit dem Eigentümer
+# der Datenbank an (Requires=); mailpiler arbeitet nur mit dem
+# Laufzeitkonto (ohne CREATE, DROP, ALTER, TRIGGER) und wartet hier nur
+for _ in $(seq 60); do
+	if mysql --defaults-file=/etc/piler/.my.cnf -N -B "$MYSQL_DATABASE" -e 'SHOW TABLES' 2>/dev/null | grep -qx metadata; then
+		break
+	fi
+	sleep 2
+done
+mysql --defaults-file=/etc/piler/.my.cnf -N -B "$MYSQL_DATABASE" -e 'SHOW TABLES' | grep -qx metadata || {
+	echo "havora-archive: Datenbank $MYSQL_DATABASE ohne Schema (havora-archive-schema gelaufen?)" >&2
+	exit 1
+}
+
+rm -f /var/piler/run/*pid
+rsyslogd -n &
+service cron start >/dev/null
+service php8.5-fpm start >/dev/null
+service nginx start >/dev/null
+/usr/sbin/piler-smtp -d
+/usr/sbin/piler -d
+log "gestartet"
+
+# Läuft piler oder piler-smtp nicht mehr, endet der Container (Healthcheck
+# und systemd starten neu)
+while pgrep -x piler >/dev/null && pgrep -x piler-smtp >/dev/null; do
+	sleep 10
+done
+echo "havora-archive: piler bzw. piler-smtp beendet" >&2
+exit 1
