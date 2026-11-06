@@ -102,6 +102,17 @@ notices:
       monthly, lokal und auf dem Replikationsziel (bashclub-zsync)
 status_checks:
   - run: bin/status
+# Kacheln im Dashboard start.<domain>/portal/ (havora-proxy >= 0.17.0,
+# Modulvertrag portal ab havora-core 0.61.0)
+portal:
+  - id: archiv
+    title: {de: Mailarchiv, en: Mail archive}
+    description:
+      de: Archivierte E-Mails suchen und wiederherstellen
+      en: Search and restore archived email
+    host: archive
+    icon: archive
+    order: 60
 files:
   # Konfiguration für die Container (container/piler-start kopiert sie
   # nach /etc/piler); Secrets nur hier, 0600 hv-archive
