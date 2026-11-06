@@ -13,6 +13,7 @@ Eine Zeile je Dienst im Format des Checkmk-Local-Checks ohne Präfix:
   /srv/hv/archive/state/journal.json)
 - Archiv Integrität: letzte Prüfung (havora-archive verify, Timer
   wöchentlich): CRIT bei veränderten Mails, WARN wenn älter als 8 Tage
+  bzw. nie geprüft, obwohl die älteste Mail älter als 8 Tage ist
 - Archiv Aufbewahrung: Trigger der Datenbank, keine Frist kürzer als
   vorgegeben, lokale Konten gesperrt, Löschen nach Ablauf wie in der
   Antwortdatei, Legal Hold
@@ -184,7 +185,13 @@ def main():
 
     # Archiv Integrität
     verify = load(STATE / "verify.json")
-    if verify is None:
+    oldest = (info or {}).get("oldest_arrived")
+    if verify is None and (not oldest or NOW - oldest <= 8 * 86400):
+        # Neu eingerichtet: Die erste Prüfung läuft mit dem Timer (sonntags);
+        # erst wenn die älteste Mail älter als 8 Tage und nie geprüft ist, warnen
+        line(OK, "Archiv Integrität", "noch nicht geprüft, erste Prüfung mit dem Timer (havora-archive verify, "
+             "wöchentlich)")
+    elif verify is None:
         line(WARN, "Archiv Integrität", "noch nicht geprüft (havora-archive verify, Timer wöchentlich)")
     elif verify.get("failed"):
         ids = ", ".join(str(i) for i in verify["failed"][:10])

@@ -67,13 +67,22 @@ def test_journal_states(tmp_path):
 
 
 @pytest.mark.parametrize("verify, state", [
-    (None, 1),
+    (None, 0),
     ({"time": NOW - 3600, "total": 42, "checked": 42, "failed": [7]}, 2),
     ({"time": NOW - 3600, "total": 42, "checked": 40, "failed": []}, 2),
     ({"time": NOW - 9 * 86400, "total": 42, "checked": 42, "failed": []}, 1),
 ])
 def test_integrity(tmp_path, verify, state):
     assert run(tmp_path, verify=verify)["Archiv Integrität"][0] == state
+
+
+def test_integrity_never_checked(tmp_path):
+    """Neu eingerichtet: kein WARN bis zur ersten Prüfung durch den Timer."""
+    s = run(tmp_path, info=dict(INFO, oldest_arrived=NOW - 86400))
+    assert s["Archiv Integrität"][0] == 0 and "erste Prüfung mit dem Timer" in s["Archiv Integrität"][1]
+    assert run(tmp_path, info=dict(INFO, total=0, oldest_arrived=None))["Archiv Integrität"][0] == 0
+    s = run(tmp_path, info=dict(INFO, oldest_arrived=NOW - 9 * 86400))
+    assert s["Archiv Integrität"][0] == 1 and "noch nicht geprüft" in s["Archiv Integrität"][1]
 
 
 def test_retention_problems(tmp_path):

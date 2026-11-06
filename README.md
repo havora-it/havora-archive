@@ -81,7 +81,7 @@ Units (System): `havora-archive-setup.service` (nach dem Entsperren, wartet auf 
 |---|---|---|---|
 | Archiv | Container aktiv, Anzahl, letzte Mail | keine neue Mail seit `max_quiet_hours` | Container nicht aktiv, Datenbank nicht lesbar |
 | Archiv Journal | Brücke nimmt an, Spool leer | Mails im Spool | Brücke nicht erreichbar, Mail weder archiviert noch im Spool |
-| Archiv Integrität | letzte Prüfung ohne Befund | nie bzw. vor > 8 Tagen geprüft | Prüfsumme weicht ab, Prüfung unvollständig |
+| Archiv Integrität | letzte Prüfung ohne Befund | vor > 8 Tagen bzw. nie geprüft, obwohl die älteste Mail älter als 8 Tage ist (bis zur ersten Prüfung durch den Timer OK) | Prüfsumme weicht ab, Prüfung unvollständig |
 | Archiv Aufbewahrung | Trigger, Fristen, Konten, purge wie eingestellt | purge abweichend (WebUI) | Trigger fehlen, Frist zu kurz, lokale Konten offen |
 
 ## Datasets
