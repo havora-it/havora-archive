@@ -103,7 +103,7 @@ notices:
 status_checks:
   - run: bin/status
 # Kacheln im Dashboard start.<domain>/portal/ (havora-proxy >= 0.17.0,
-# Modulvertrag portal ab havora-core 0.61.0)
+# Modulvertrag portal ab havora-core 0.66.0)
 portal:
   - id: archiv
     title: {de: Mailarchiv, en: Mail archive}
