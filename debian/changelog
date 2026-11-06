@@ -1,3 +1,13 @@
+havora-archive (0.4.1) unstable; urgency=medium
+
+  * Status „Archiv Integrität“: Neu eingerichtet ohne WARN. Bis zur ersten
+    Prüfung durch den wöchentlichen Timer OK („erste Prüfung mit dem
+    Timer“); WARN erst, wenn die älteste Mail seit mehr als 8 Tagen da und
+    nie geprüft ist. Vorher meldete jeder frische Server bis zu einer Woche WARN
+    (E2E havora-mail 0.20.0: Status ohne WARN/CRIT).
+
+ -- Thorsten Spille <thorsten.spille@gmail.com>  Fri, 06 Nov 2026 13:00:00 +0100
+
 havora-archive (0.4.0) unstable; urgency=medium
 
   * Kacheln für das Dashboard unter start.<domain> (Modulvertrag portal,
