@@ -1,7 +1,8 @@
 havora-archive (0.4.0) unstable; urgency=medium
 
   * Kacheln für das Dashboard unter start.<domain> (Modulvertrag portal,
-    havora-core 0.66.0, Darstellung havora-proxy 0.17.0): Mailarchiv (Dienste).
+    havora-core 0.66.0, Darstellung havora-proxy 0.17.0): Mailarchiv
+    (Dienste).
 
  -- Thorsten Spille <thorsten.spille@gmail.com>  Fri, 06 Nov 2026 12:00:00 +0100
 
