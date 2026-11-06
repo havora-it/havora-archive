@@ -122,3 +122,7 @@ Minimalausstattung aus havora-testing (apt über den apt-Cache), havora-mail, ha
 ## Lizenz
 
 AGPL-3.0-or-later (eigener Code). mailpiler GPL-3.0-only, Manticore GPL-3.0-or-later (Images aus `freehold-images`); MariaDB (GPL-2.0) kommt aus havora-mariadb.
+
+## Dashboard
+
+Ab 0.4.0 meldet das Modul Kacheln für das Dashboard unter `start.<domain>/portal/` an (`portal` in `module.yaml`, Modulvertrag aus havora-core 0.67.0, Darstellung havora-proxy 0.17.0): Mailarchiv (Dienste). Gäste sehen keine Kacheln.

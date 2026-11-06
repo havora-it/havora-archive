@@ -129,7 +129,7 @@ def test_module_contract():
 def test_module_yaml_fields():
     allowed = {"name", "package", "tier", "user", "subids", "datasets", "requires", "publish", "hostnames",
                "ldap_accounts", "secrets", "healthchecks", "notices", "files", "quadlets", "enable",
-               "status_checks", "sockets", "databases", "retention", "hooks"}
+               "status_checks", "sockets", "databases", "retention", "hooks", "portal"}
     assert set(META) <= allowed
     for notice in META["notices"]:
         assert set(notice) <= {"when", "path", "message", "level"} and re.fullmatch(r"[a-z0-9_/-]+", notice["path"])
