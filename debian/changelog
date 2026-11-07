@@ -1,3 +1,14 @@
+havora-archive (0.4.3) unstable; urgency=medium
+
+  * Datenabhängige System-Units an havora-data-unlocked.target statt
+    multi-user.target (havora-archive-setup.service; havora-host >= 0.80.0,
+    ADR 0005 Nachtrag 2026-11-07): Scheiterte beim Boot der erste
+    Entsperrversuch, übersprang systemd sie wegen ihrer Condition auf die
+    Daten, und der spätere erfolgreiche Versuch startete sie nicht mehr.
+    havora apply aktiviert sie nach dem Update neu.
+
+ -- Thorsten Spille <thorsten.spille@gmail.com>  Sat, 07 Nov 2026 19:00:00 +0100
+
 havora-archive (0.4.2) unstable; urgency=medium
 
   * setup (Timer, root): Die CA des DC (tls/dc-ca.pem) wird über
