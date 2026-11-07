@@ -805,10 +805,14 @@ def step_retention():
     if check.returncode != 1 or "in der Frist" not in check.stdout:
         fail(f"retention.check: Exit {check.returncode}, {check.stdout.strip()} {check.stderr.strip()[-200:]}")
     print(f"OK retention.check: {check.stdout.strip()}")
-    done = subprocess.run(["havora", "module", "purge", "archive", "--confirm", "archive"], capture_output=True,
+    # mail mit nennen: archive allein lehnt core schon vorher ab (archive wird von
+    # mail gebraucht). Die Aufbewahrungspflicht prüft core für alle genannten
+    # Module, bevor irgendetwas gelöscht wird.
+    done = subprocess.run(["havora", "module", "purge", "archive", "mail", "--confirm", "archive",
+                           "--confirm", "mail"], capture_output=True,
                           text=True, stdin=subprocess.DEVNULL, timeout=600)
     text = done.stdout + done.stderr
-    if done.returncode == 0 or "in der Frist" not in text:
+    if done.returncode == 0 or "purge verweigert: archive" not in text or "in der Frist" not in text:
         fail(f"purge nicht verweigert: Exit {done.returncode}: {text.strip()[-400:]}")
     if not Path("/srv/hv/archive/store").is_dir() or sql("SELECT COUNT(*) FROM metadata;")[0][0] == "0":
         fail("Archiv nach dem verweigerten purge nicht mehr da")
