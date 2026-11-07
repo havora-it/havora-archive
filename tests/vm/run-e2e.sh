@@ -9,8 +9,10 @@
 # Test-Registry (signiert; IMAGES=override: archiv-e2e/…, images.sh).
 #
 # Geprüft: Einrichtung in einem apply, Container healthy, Schutz der
-# Datenbank; Mail eingehend, ausgehend, intern und mit Bcc im Archiv samt
-# Envelope-Empfängern, intern Byte für Byte; Nutzer sieht nur seine Mails,
+# Datenbank; Mail eingehend (25), ausgehend, intern (587, 465, Webmailer per
+# JMAP) und mit Bcc im Archiv samt
+# Envelope-Empfängern, intern Byte für Byte; Systemmails der Module
+# (havora-smtp-<modul>) nur mit archive.system_mail; Nutzer sieht nur seine Mails,
 # Prüfer alle (über Caddy und Authelia mit 2FA, Bcc nur für Prüfer
 # sichtbar); keine lokale Anmeldung, gefälschter Remote-User wirkungslos,
 # Ports nur für die vorgesehenen Dienstnutzer; Löschen vor Ablauf nicht
@@ -146,15 +148,18 @@ check "TOTP e2e-anna (Prüferin) und e2e-bert" sh -c "ssh $ssh_opts root@$ip 'py
 echo "== Mails ins Archiv"
 check "Senden: intern, nach außen, mit Bcc (587, e2e-anna)" ae send
 check "Senden: eingehend über 25 von außen (Namespace extern)" ext send-inbound
-check "Alle vier im Archiv" ae wait
+check "Senden: 465 (TLS) und Webmailer (JMAP-EmailSubmission) an e2e-bert" ae send-paths
+check "Senden: Systemmails der Module (havora-smtp-identity, havora-smtp-vault über 4587)" ae send-system
+check "Alle Nutzermails im Archiv (587, 465, Webmailer, 25)" ae wait
+check "Systemmails nur mit archive.system_mail im Archiv (ADR 0028)" ae system-check
 check "Envelope-Empfänger (auch Bcc) im Archiv" ae envelope
 check "havora-archive stats: plausible Zahlen, keine Adressen oder Betreffs" ae stats
 check "Interne Mail Byte für Byte unverändert" ae unchanged intern
 check "Ausgehende Mail beim Test-SMTP angekommen (Archiv hält nichts auf)" sut "timeout 120 sh -c 'until grep -rlq archiv-aussen /root/smtp-sink; do sleep 5; done'"
 
 echo "== Zugriff"
-check "e2e-bert (Nutzer, Caddy + Authelia 2FA): eigene Mails, nicht die von anna nach außen" ae web e2e-bert intern,bcc,eingang aussen
-check "e2e-anna (Prüferin, Caddy + Authelia 2FA): alle" ae web e2e-anna intern,aussen,bcc,eingang
+check "e2e-bert (Nutzer, Caddy + Authelia 2FA): eigene Mails, nicht die von anna nach außen" ae web e2e-bert intern,bcc,eingang,submissions,webmail aussen
+check "e2e-anna (Prüferin, Caddy + Authelia 2FA): alle" ae web e2e-anna intern,aussen,bcc,eingang,submissions,webmail
 check "e2e-carl (nur Bcc-Empfänger, Remote-User direkt): nur die Bcc-Mail" ae web e2e-carl bcc intern,aussen,eingang direct
 check "Prüferin: Mail mit Envelope (Bcc)" ae headers e2e-anna bcc envelope
 check "Nutzer: Mail ohne Envelope und Bcc" ae headers e2e-bert bcc no-envelope

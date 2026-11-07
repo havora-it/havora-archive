@@ -43,6 +43,12 @@ import time
 import zipfile
 from pathlib import Path
 
+# havora.safefs aus havora-core (>= 0.79.0): /srv/hv/archive gehört hv-archive,
+# /srv/hv/identity hv-identity; beide können dort Einträge durch Symlinks
+# ersetzen. safefs folgt ihnen nicht
+sys.path.insert(0, os.environ.get("HAVORA_CORE_LIB", "/usr/share/havora-core"))
+from havora import safefs  # noqa: E402
+
 CONF = Path(os.environ.get("HAVORA_ARCHIVE_CONF", "/etc/havora/archive.json"))
 DB_CONF = Path(os.environ.get("HAVORA_ARCHIVE_DB_CONF", "/srv/hv/archive/schema/schema.env"))
 STATE = Path(os.environ.get("HAVORA_ARCHIVE_STATE", "/var/lib/havora-archive"))
@@ -196,19 +202,16 @@ def ensure_groups(c):
 
 
 def copy_dc_ca():
-    target = HOME / "tls" / "dc-ca.pem"
-    if not DC_CA.is_file():
+    try:
+        data = safefs.read_bytes(str(DC_CA))
+    except FileNotFoundError:
         raise Fail(f"{DC_CA} fehlt (havora-identity eingerichtet?)")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    data = DC_CA.read_bytes()
-    if target.is_file() and target.read_bytes() == data:
-        return False
-    tmp = target.with_suffix(".tmp")
-    tmp.write_bytes(data)
     pw = pwd.getpwnam(USER)
-    os.chown(tmp, pw.pw_uid, pw.pw_gid)
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, target)
+    target = HOME / "tls" / "dc-ca.pem"
+    st = safefs.stat(str(target))
+    if st is not None and safefs.read_bytes(str(target)) == data:
+        return False
+    safefs.write_file(str(target), data, 0o644, pw.pw_uid, pw.pw_gid, parents=True, parent_mode=0o755)
     return True
 
 
@@ -237,7 +240,7 @@ def cmd_setup(args):
             "WHERE `key` = 'enable_purge';\n")
         result["steps"].append("Lokale Konten gesperrt, Löschen nach Ablauf "
                                + ("an" if c["purge_expired"] else "aus"))
-    except (Fail, subprocess.SubprocessError, OSError) as e:
+    except (Fail, subprocess.SubprocessError, OSError, safefs.SafeFsError) as e:
         result["pending"] = str(e)
         # seit wann ununterbrochen ausstehend (Status warnt erst nach 30 min)
         result["pending_since"] = previous.get("pending_since") if previous.get("pending") else time.time()
@@ -645,7 +648,7 @@ def main(argv=None):
         return {"setup": cmd_setup, "verify": cmd_verify, "export": cmd_export,
                 "legal-hold": cmd_legal_hold, "info": cmd_info, "stats": cmd_stats,
                 "retention-check": cmd_retention_check, "purge-hook": cmd_purge_hook}[args.cmd](args)
-    except (Fail, subprocess.SubprocessError, OSError, KeyError, ValueError) as e:
+    except (Fail, subprocess.SubprocessError, OSError, KeyError, ValueError, safefs.SafeFsError) as e:
         print(f"havora-archive: {e}", file=sys.stderr)
         return 1
 

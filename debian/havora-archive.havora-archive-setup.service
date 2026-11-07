@@ -1,7 +1,7 @@
 [Unit]
 Description=Havora Workspace: Mailarchiv einrichten (CA des DC, AD-Gruppen, Schutz der Datenbank)
 Documentation=man:havora-archive(8)
-After=havora-unlock.service
+After=havora-unlock.service havora-data-unlocked.target
 # Nur mit entsperrten Daten (Home von hv-archive)
 ConditionPathIsMountPoint=/srv/hv/archive
 
@@ -14,4 +14,6 @@ ExecStart=/usr/sbin/havora-archive setup --timeout 60
 TimeoutStartSec=300
 
 [Install]
-WantedBy=multi-user.target
+# Nach dem Entsperren der Daten, auch nach einem späteren
+# Wiederholungsversuch (havora-core 0.80.0, ADR 0005 Nachtrag 2026-11-07)
+WantedBy=havora-data-unlocked.target
