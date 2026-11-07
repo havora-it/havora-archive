@@ -1,11 +1,11 @@
-.TH HAVORA-ARCHIVE 8 "2026-11-05" "havora-archive 0.3.0" "Havora Workspace"
+.TH HAVORA-ARCHIVE 8 "2026-11-07" "havora-archive 0.5.0" "Havora Workspace"
 .SH NAME
 havora-archive \- Betrieb des Mailarchivs (mailpiler) auf Havora-Servern
 .SH SYNOPSIS
 .B havora-archive
 .RB { setup " [" --timeout
 .IR sekunden ]
-.RB | verify | info | retention-check | purge-hook }
+.RB | verify | info | "stats [--json]" | retention-check | purge-hook }
 .br
 .B havora-archive export --from
 .I JJJJ-MM-TT
@@ -65,6 +65,15 @@ Adressen, deren Mails auch nach Ablauf der Frist nicht gelöscht werden.
 .B info
 Kennzahlen als JSON (Anzahl, letzte Mail, Trigger, Legal Hold). Die Trigger
 liest es als Eigentümer der Datenbank, alles andere mit dem Laufzeitkonto.
+.TP
+.B stats \fR[\fB--json\fR]
+Kennzahlen wie die Statusseite der Oberfläche von mailpiler: archivierte
+und verarbeitete Mails, Zähler (empfangen, Duplikate, Viren, ignoriert),
+Größen (original, gespeichert, Datenbank, Index), Belegung der Datasets,
+Rate und Reichweite des freien Platzes, Warteschlange (Spool, Fehler),
+letzte Läufe (Löschen, Index, Integritätsprüfung) und die Adresse des
+Archivs. Nur aggregiert, ohne Adressen, Betreffs oder Fehlertexte; nur mit
+dem Laufzeitkonto der Datenbank.
 .TP
 .B retention-check
 Für havora module purge (module.yaml: retention): Exit 1 mit Begründung,
