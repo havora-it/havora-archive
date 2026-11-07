@@ -202,3 +202,71 @@ def test_root_required(capsys, monkeypatch):
     monkeypatch.setattr(cli.os, "geteuid", lambda: 1000)
     assert cli.main(["info"]) == 1
     assert "nur als root" in capsys.readouterr().err
+
+
+# --- Angriffe über Symlinks (havora.safefs): setup läuft als root und
+# schreibt in /srv/hv/archive (hv-archive) bzw. liest aus dem Home von
+# hv-identity. Nur als root aussagekräftig (CI-Container).
+import os  # noqa: E402
+
+ATTACKER = 65534  # nobody
+needs_root = pytest.mark.skipif(os.geteuid() != 0, reason="Angriffstest braucht root (Container)")
+
+
+def dc_ca_setup(tmp_path, monkeypatch):
+    home, ident, outside = tmp_path / "home", tmp_path / "identity", tmp_path / "outside"
+    for d in (home, ident, outside):
+        d.mkdir()
+    os.chown(home, ATTACKER, ATTACKER)
+    os.chown(ident, ATTACKER, ATTACKER)
+    (ident / "ca.pem").write_text("DC-CA")
+    victim = outside / "victim"
+    victim.write_text("GEHEIM")
+    monkeypatch.setattr(cli, "HOME", home)
+    monkeypatch.setattr(cli, "DC_CA", ident / "ca.pem")
+    monkeypatch.setattr(cli, "USER", "nobody")
+    return home, ident, outside, victim
+
+
+def untouched(victim):
+    st = victim.stat()
+    return victim.read_text() == "GEHEIM" and (st.st_uid, st.st_mode & 0o777) == (0, 0o644)
+
+
+@needs_root
+def test_copy_dc_ca(tmp_path, monkeypatch):
+    home, _, _, _ = dc_ca_setup(tmp_path, monkeypatch)
+    assert cli.copy_dc_ca() is True
+    target = home / "tls" / "dc-ca.pem"
+    st = target.stat()
+    assert target.read_text() == "DC-CA" and (st.st_uid, st.st_mode & 0o777) == (ATTACKER, 0o644)
+    assert cli.copy_dc_ca() is False
+
+
+@needs_root
+def test_copy_dc_ca_symlink_dir(tmp_path, monkeypatch):
+    home, _, outside, victim = dc_ca_setup(tmp_path, monkeypatch)
+    (home / "tls").symlink_to(outside)
+    with pytest.raises(Exception, match="Symlink"):
+        cli.copy_dc_ca()
+    assert untouched(victim) and sorted(p.name for p in outside.iterdir()) == ["victim"]
+
+
+@needs_root
+def test_copy_dc_ca_symlink_tmp(tmp_path, monkeypatch):
+    home, _, _, victim = dc_ca_setup(tmp_path, monkeypatch)
+    (home / "tls").mkdir()
+    os.chown(home / "tls", ATTACKER, ATTACKER)
+    (home / "tls" / "dc-ca.tmp").symlink_to(victim)
+    cli.copy_dc_ca()
+    assert untouched(victim)
+
+
+@needs_root
+def test_copy_dc_ca_symlink_source(tmp_path, monkeypatch):
+    home, ident, _, victim = dc_ca_setup(tmp_path, monkeypatch)
+    (ident / "ca.pem").unlink()
+    (ident / "ca.pem").symlink_to(victim)
+    with pytest.raises(Exception, match="Symlink"):
+        cli.copy_dc_ca()
+    assert not (home / "tls" / "dc-ca.pem").exists()
