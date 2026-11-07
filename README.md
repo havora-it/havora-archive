@@ -110,6 +110,8 @@ python3 ../freehold-ci/lint/quadlet-lint.py --dryrun module/quadlet
 
 `tests/test_journal.py` prüft die Brücke gegen einen Test-SMTP-Server mit einem Milter-Client wie Stalwart 1.0 (`tests/milter_client.py`): Bytes unverändert, Bcc im Envelope, Rekonstruktion, Spool und Nachlieferung, tempfail, über 100 Empfänger.
 
+`MAIL_SRC=../freehold-mail tests/stalwart/run.sh [true|false]` (lokal, podman, ca. 10 s) prüft die Einlieferungswege gegen ein echtes Stalwart 1.0.1 mit der echten Brücke und dem echten `stalwart-config` von havora-mail: 25 von außen, 587, 465 und Webmailer (JMAP-EmailSubmission) kommen ins Archiv, Systemmails der Module (`havora-smtp-identity`, `havora-smtp-vault`, z. B. Anmeldecode von Authelia, Mail von Vaultwarden) nur mit `archive.system_mail` (Argument `true`).
+
 ### E2E auf der VM
 
 ```
@@ -117,7 +119,7 @@ MAIL_SRC=../freehold-mail sh tests/vm/eingabe.sh <arbeitsbereich> <eingabe>   # 
 IMAGES=override sh tests/vm/run-e2e.sh <eingabe> [--keep]                     # auf pvebuild als root, VM 9280
 ```
 
-Minimalausstattung aus havora-testing (apt über den apt-Cache), havora-mail, havora-mariadb und havora-archive aus der Eingabe, Images vor der Veröffentlichung aus `registry.havora-it.de/archiv-e2e/…` (`tests/vm/images.sh`). Geprüft: Einrichtung, Mail eingehend/ausgehend/intern/Bcc im Archiv samt Envelope, Bytes unverändert, Nutzer/Prüfer über Caddy und Authelia, Ports, lokale Anmeldung, Löschen vor Ablauf (Laufzeitkonto: DROP/ALTER/TRIGGER verweigert, WebUI, pilerpurge, Frist verkürzen), Laufzeitrechte für pilerpurge und Statistik, Integrität (ein Bit), Export, Spool, 451 ohne Brücke, Neustart, Wiederherstellung aus Snapshot.
+Minimalausstattung aus havora-testing (apt über den apt-Cache), havora-mail, havora-mariadb und havora-archive aus der Eingabe, Images vor der Veröffentlichung aus `registry.havora-it.de/archiv-e2e/…` (`tests/vm/images.sh`). Geprüft: Einrichtung, Mail eingehend (25)/ausgehend/intern (587, 465, Webmailer per JMAP)/Bcc im Archiv samt Envelope, Systemmails der Module nur mit `archive.system_mail`, Bytes unverändert, Nutzer/Prüfer über Caddy und Authelia, Ports, lokale Anmeldung, Löschen vor Ablauf (Laufzeitkonto: DROP/ALTER/TRIGGER verweigert, WebUI, pilerpurge, Frist verkürzen), Laufzeitrechte für pilerpurge und Statistik, Integrität (ein Bit), Export, Spool, 451 ohne Brücke, Neustart, Wiederherstellung aus Snapshot.
 
 ## Lizenz
 

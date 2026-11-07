@@ -186,6 +186,121 @@ def step_send_inbound():
     print(f"OK eingehend über 25: {subject}")
 
 
+def step_send_paths():
+    """Weitere Einlieferungswege von e2e-anna an e2e-bert (intern): 465 (TLS,
+    Geräte-Passwort) und Webmailer (JMAP-EmailSubmission mit dem Passwort der
+    Webmailer-Sitzung, wie Bulwark). Beide laufen bei Stalwart durch
+    queue_message und damit durch den Journal-Milter."""
+    d = domain()
+    anna, bert = f"e2e-anna@{d}", f"e2e-bert@{d}"
+    m = mail()
+    subject = f"archiv-submissions-{secrets.token_hex(3)}"
+    raw, mid = raw_mail(f"Anna <{anna}>", [bert], subject)
+    with m.smtp_client(465) as s:
+        s.login(anna, m.device("e2e-anna"))
+        refused = s.sendmail(anna, [bert], raw)
+    if refused:
+        fail(f"465 abgelehnt: {refused}")
+    remember("submissions", subject, mid, raw, [bert])
+    print(f"OK submissions (465): {subject} an {bert}")
+
+    subject = f"archiv-webmail-{secrets.token_hex(3)}"
+    _jar, _session, secret = m.webmail_login("e2e-anna")
+    auth = m.basic(anna, secret)
+    host = f"webmail.{d}"
+    using = ("urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission")
+    status, _, body = m.https(host, "GET", "/jmap/session", {"Authorization": auth})
+    if status != 200:
+        fail(f"JMAP-Sitzung über {host}: {status}")
+    acc = json.loads(body)["primaryAccounts"]["urn:ietf:params:jmap:mail"]
+    boxes, idents = m.jmap(host, auth, [["Mailbox/get", {"accountId": acc}, "0"],
+                                        ["Identity/get", {"accountId": acc}, "1"]], using)
+    drafts = next((b["id"] for b in boxes["list"] if b.get("role") == "drafts"), boxes["list"][0]["id"])
+    ident_id = next((i["id"] for i in idents["list"] if i["email"].lower() == anna), None)
+    if ident_id is None:
+        (res,) = m.jmap(host, auth, [["Identity/set", {"accountId": acc, "create": {"i": {
+            "name": "Anna", "email": anna}}}, "0"]], using)
+        ident_id = res["created"]["i"]["id"]
+    created, submitted = m.jmap(host, auth, [
+        ["Email/set", {"accountId": acc, "create": {"e": {
+            "mailboxIds": {drafts: True}, "keywords": {"$draft": True},
+            "from": [{"name": "Anna", "email": anna}], "to": [{"email": bert}], "subject": subject,
+            "bodyValues": {"b": {"value": "Grüße aus dem Webmailer"}},
+            "textBody": [{"partId": "b", "type": "text/plain"}]}}}, "0"],
+        ["EmailSubmission/set", {"accountId": acc, "create": {"s": {
+            "identityId": ident_id, "emailId": "#e"}}}, "1"]], using)
+    if not submitted.get("created"):
+        fail(f"EmailSubmission abgelehnt: {json.dumps(submitted)[:300]}")
+    (got,) = m.jmap(host, auth, [["Email/get", {"accountId": acc, "ids": [created["created"]["e"]["id"]],
+                                                "properties": ["messageId"]}, "0"]], using)
+    mid = "<" + got["list"][0]["messageId"][0] + ">"
+    remember("webmail", subject, mid, b"", [bert])
+    print(f"OK webmail (JMAP-EmailSubmission über {host}): {subject} an {bert}")
+
+
+def system_mail_archived():
+    """archive.system_mail aus der Antwortdatei (Standard false)."""
+    import yaml
+    answers = yaml.safe_load(Path("/var/lib/havora/havora.yaml").read_text()) or {}
+    return bool((answers.get("archive") or {}).get("system_mail", False))
+
+
+def step_send_system():
+    """Systemmails der Module wie Authelia (Anmeldecode) und Vaultwarden: Konto
+    havora-smtp-<modul> über 127.0.0.1:4587 (STARTTLS, App-Passwort aus
+    /srv/hv/mail/smtp/<modul>, Absender smtp.sender) an e2e-bert. Ins Archiv
+    nur mit archive.system_mail (ADR 0028), geprüft mit system-check."""
+    d = domain()
+    bert = f"e2e-bert@{d}"
+    sent = {}
+    for module in ("identity", "vault"):
+        clients = json.loads(Path("/srv/hv/mail/etc/smtp-accounts.json").read_text())
+        client = next((c for c in clients if c["module"] == module), None)
+        if client is None:
+            fail(f"kein Sendekonto für {module} in smtp-accounts.json: {clients}")
+        password = Path(f"/srv/hv/mail/smtp/{module}").read_text().strip()
+        subject = f"archiv-system-{module}-{secrets.token_hex(3)}"
+        raw, mid = raw_mail(f"<{client['sender_address']}>", [bert], subject)
+        with smtplib.SMTP("127.0.0.1", 4587, local_hostname="localhost", timeout=60) as s:
+            s._host = f"mail.{d}"
+            s.starttls(context=ssl.create_default_context(cafile=ROOT_PEM))
+            s.login(client["login"], password)
+            refused = s.sendmail(client["sender_address"], [bert], raw)
+        if refused:
+            fail(f"{module}: abgelehnt: {refused}")
+        sent[module] = {"subject": subject, "message_id": mid}
+        print(f"OK Systemmail {module} ({client['login']}, 4587): {subject} an {bert}")
+    save(system_mails=sent)
+
+
+def step_system_check():
+    """Systemmails im Archiv genau dann, wenn archive.system_mail. Ohne: erst
+    warten, bis die zuletzt gesendete Nutzermail (webmail) archiviert ist,
+    dann noch 30 s, damit ein Fehlen nicht nur Verzögerung ist."""
+    want = system_mail_archived()
+    mails = state()["system_mails"]
+    deadline = time.time() + 300
+    if want:
+        step_wait_subjects({f"system-{k}": v["subject"] for k, v in mails.items()}, deadline)
+        print("OK Systemmails im Archiv (archive.system_mail: true)")
+        return
+    step_wait("webmail")
+    time.sleep(30)
+    found = {k: v["subject"] for k, v in mails.items() if archived(v["subject"]) is not None}
+    if found:
+        fail(f"Systemmails im Archiv trotz archive.system_mail: false: {found}")
+    print(f"OK Systemmails ({', '.join(mails)}) nicht im Archiv (archive.system_mail: false, ADR 0028)")
+
+
+def step_wait_subjects(subjects, deadline):
+    for kind, subject in subjects.items():
+        while archived(subject) is None:
+            if time.time() > deadline:
+                fail(f"{kind} ({subject}) nach 5 min nicht im Archiv")
+            time.sleep(5)
+        print(f"OK im Archiv: {kind} ({subject}), ID {archived(subject)}")
+
+
 def step_send_one(kind, user, rcpt):
     raw, mid = raw_mail(f"<{user}@{domain()}>", [rcpt], f"archiv-{kind}-{secrets.token_hex(3)}")
     subject = re.search(rb"Subject: (\S+)", raw).group(1).decode()
@@ -773,7 +888,8 @@ def step_count():
 
 def main():
     args = sys.argv[2:]
-    steps = {"send": step_send, "send-inbound": step_send_inbound,
+    steps = {"send": step_send, "send-inbound": step_send_inbound, "send-paths": step_send_paths,
+             "send-system": step_send_system, "system-check": step_system_check,
              "send-one": lambda: step_send_one(*args), "wait": lambda: step_wait(*args),
              "envelope": step_envelope, "unchanged": lambda: step_unchanged(*args),
              "web": lambda: step_web(*args), "headers": lambda: step_headers(*args),
