@@ -66,12 +66,29 @@ havora-archive verify                   alle Mails entschlüsseln und SHA-256 pr
 havora-archive export --from 2026-01-01 --to 2026-12-31 [--address a@b] [--out datei.zip]
 havora-archive legal-hold list|add|remove [adresse]
 havora-archive info                     Kennzahlen (JSON)
+havora-archive stats [--json]           Kennzahlen der Statusseite von mailpiler (nur aggregiert)
 havora-archive retention-check          für havora module purge (Exit 1: Mails in der Frist)
 havora-archive purge-hook               für havora module purge (selbst angelegte AD-Gruppen, Zustand)
 havora logs archive-piler | archive-journal | archive-index | archive-schema
 ```
 
 Export (Z3): ZIP mit `mails/<id>.eml` (wie archiviert), `index.csv` (Semikolon, UTF-8 mit BOM: Eingang, Absender, Empfänger samt Envelope, Betreff, Message-ID, Prüfsummen, Aufbewahrung), `SHA256SUMS`, `LIESMICH.txt`; Vorgabe-Ziel `/srv/hv/archive/export` (Dataset `archive/export`, 0600).
+
+`stats` übernimmt die Statusseite der mailpiler-Oberfläche (Admin → Status, `webui/model/health/health.php`), damit Admins dafür nicht in mailpiler müssen (Anzeige in havora-admin unter „Archiv“). Nur Zahlen und Zeitpunkte, keine Adressen, Betreffs oder Fehlertexte; Datenbank nur mit dem Laufzeitkonto.
+
+| Kennzahl | Quelle |
+|---|---|
+| Archivierte Mails, verarbeitet in 60 min/24 h/7/30 Tagen, älteste/neueste | `metadata` (`arrived`, `deleted`) |
+| Empfangen, Duplikate, Viren, Ignoriert, Größe original/gespeichert | `counter` (schreibt piler direkt, `update_counters_to_memcached=0`) |
+| Größe der Datenbank | `information_schema.TABLES` der Datenbank piler |
+| Belegung Store und Index, frei | ZFS-Datasets `archive/store`, `archive/index` (`zfs list`) |
+| Mails je Tag, Trend, Platz reicht (Tage) | wie mailpiler: Rate der letzten 30 Tage × (Store + Datenbank + Index) je Mail, freier Platz im Store |
+| Warteschlange | Dateien in `spool/<n>/` (piler-smtp → piler) und `error/` (nicht verarbeitbar) |
+| Löschen nach Ablauf, letzter Löschlauf, letzter Indexlauf | `option.enable_purge`, `stat/purge`, `stat/indexer` (mtime) |
+| Letzte Integritätsprüfung | `/var/lib/havora-archive/verify.json` |
+| Journal-Brücke | Zähler aus `state/journal.json` (ohne Fehlertext) |
+
+Nicht übernommen: CPU, Speicher, Swap, Betriebssystem, Uptime (zeigt havora-admin unter „System“ bzw. Checkmk), SMTP-Banner (prüft `havora status`), Version von piler (Container-Übersicht).
 
 Units (System): `havora-archive-setup.service` (nach dem Entsperren, wartet auf das Schema), `havora-archive-setup.timer` (alle 10 Minuten; fehlt beim ersten apply noch etwas, meldet setup „ausstehend“ statt eines Fehlers), `havora-archive-verify.timer` (sonntags 03:30).
 

@@ -12,6 +12,10 @@
   havora-archive legal-hold list|add|remove [ADRESSE]
                                     Sperre gegen Löschen nach Ablauf (Legal Hold)
   havora-archive info               Kennzahlen als JSON
+  havora-archive stats [--json]     Kennzahlen wie die Statusseite von
+                                    mailpiler (Mengen, Größen, Duplikate,
+                                    Warteschlange, Speicher, letzte Läufe),
+                                    nur aggregiert, ohne Adressen und Betreffs
   havora-archive retention-check    für havora module purge: Exit 1, solange
                                     Mails in der Frist liegen
   havora-archive purge-hook         für havora module purge: selbst angelegte
@@ -473,6 +477,148 @@ def cmd_info(args):
     return 0
 
 
+# --- stats ------------------------------------------------------------------
+
+def dataset_usage(path):
+    """Belegung des ZFS-Datasets unter path in Byte (used, available,
+    logical) oder None (kein ZFS, nicht eingehängt)."""
+    try:
+        done = subprocess.run(["zfs", "list", "-Hp", "-o", "used,available,logicalused", str(path)],
+                              capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    fields = done.stdout.split()
+    if done.returncode != 0 or len(fields) != 3:
+        return None
+    used, available, logical = (int(f) for f in fields)
+    return {"used": used, "available": available, "logical": logical}
+
+
+def count_files(path, depth=0):
+    """Dateien in path (depth 1: in den Unterverzeichnissen, wie spool/<n>/)."""
+    try:
+        entries = list(Path(path).iterdir())
+    except OSError:
+        return 0
+    if depth:
+        return sum(count_files(e, depth - 1) for e in entries if e.is_dir())
+    return sum(1 for e in entries if e.is_file())
+
+
+def mtime(path):
+    try:
+        return int(Path(path).stat().st_mtime)
+    except OSError:
+        return None
+
+
+def load_json(path):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def stats():
+    """Kennzahlen der Statusseite von mailpiler (webui model/health):
+    Datenbank piler mit dem Laufzeitkonto, Dateien unter /srv/hv/archive.
+    Nur Zahlen und Zeitpunkte: keine Adressen, Betreffs oder Fehlertexte."""
+    now = int(time.time())
+    windows = ", ".join(f"IFNULL(SUM(arrived > {now - s}), 0)" for s in (3600, 86400, 7 * 86400, 30 * 86400))
+    (meta, counter, misc) = rows(
+        f"SELECT IFNULL(SUM(deleted = 0), 0), {windows}, IFNULL(MIN(IF(deleted = 0, arrived, NULL)), 0), "
+        "IFNULL(MAX(arrived), 0) FROM metadata;\n"
+        # Aggregat: genau eine Zeile, auch wenn counter leer wäre
+        "SELECT IFNULL(MAX(rcvd), 0), IFNULL(MAX(virus), 0), IFNULL(MAX(duplicate), 0), "
+        "IFNULL(MAX(`ignore`), 0), IFNULL(MAX(size), 0), IFNULL(MAX(stored_size), 0) FROM counter;\n"
+        "SELECT (SELECT IFNULL(SUM(data_length + index_length), 0) FROM information_schema.TABLES "
+        "WHERE table_schema = DATABASE()), "
+        "IFNULL((SELECT `value` FROM `option` WHERE `key` = 'enable_purge'), '0');")[:3]
+    total, hour, day, week, month, oldest, last = (int(v or 0) for v in meta)
+    rcvd, virus, duplicate, ignored, size, stored = (int(v or 0) for v in counter)
+    database, purge = int(misc[0] or 0), misc[1] == "1"
+    store, index = dataset_usage(HOME / "store"), dataset_usage(HOME / "index")
+    index_size = index["used"] if index else None
+    # wie mailpiler: Rate der letzten 30 Tage × Platz je Mail (Store,
+    # Datenbank, Index), Reichweite des freien Platzes im Store
+    per_week, per_month = round(week / 7, 2), round(month / 30, 2)
+    per_mail = (stored + database + (index_size or 0)) / rcvd if rcvd else 0
+    per_day = per_mail * per_month
+    days_left = round(store["available"] / per_day, 1) if store and per_day else None
+    trend = "steigend" if per_week > per_month else "fallend" if per_week < per_month else "gleich"
+    verify = load_json(STATE / "verify.json")
+    if verify:
+        failed = len(verify.get("failed") or [])
+        verify = {"time": verify.get("time") and int(verify["time"]), "checked": int(verify.get("checked") or 0),
+                  "failed": failed, "ok": not failed and not verify.get("error")
+                  and int(verify.get("checked") or 0) >= int(verify.get("total") or 0)}
+    journal = load_json(HOME / "state" / "journal.json") or {}
+    journal = {k: journal.get(k) for k in ("archived", "spooled", "failed", "spool", "last_archived",
+                                           "last_error", "started")}
+    hostname = (load_json(CONF) or {}).get("hostname")
+    return {
+        "schema_version": 1, "time": now,
+        "url": f"https://{hostname}/" if hostname else None,
+        "messages": {"total": total, "last_hour": hour, "last_24h": day, "last_7d": week, "last_30d": month,
+                     "oldest_arrived": oldest or None, "last_arrived": last or None},
+        "counters": {"received": rcvd, "virus": virus, "duplicate": duplicate, "ignored": ignored},
+        "size": {"original": size, "stored": stored, "database": database, "index": index_size},
+        "storage": {"store": store, "index": index},
+        "rate": {"per_day_week": per_week, "per_day_month": per_month, "trend": trend,
+                 "bytes_per_day": round(per_day) if per_day else 0, "days_left": days_left},
+        # piler-smtp legt Mails in spool/<worker>/ ab, piler verschiebt nicht
+        # verarbeitbare nach error/
+        "queue": {"spool": count_files(HOME / "spool", 1), "error": count_files(HOME / "error")},
+        "jobs": {"purge_enabled": purge, "purge_last": mtime(HOME / "stat" / "purge"),
+                 "indexer_last": mtime(HOME / "stat" / "indexer")},
+        "verify": verify or None,
+        "journal": journal,
+    }
+
+
+def size_text(n):
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(n) < 1000 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1000
+
+
+def when(ts):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else "–"
+
+
+def cmd_stats(args):
+    doc = stats()
+    if args.json:
+        print(json.dumps(doc, indent=1))
+        return 0
+    m, c, s, r, q = doc["messages"], doc["counters"], doc["size"], doc["rate"], doc["queue"]
+    store = doc["storage"]["store"]
+    lines = [
+        ("Archivierte Mails", m["total"]),
+        ("Verarbeitet", f"{m['last_hour']} (60 min), {m['last_24h']} (24 h), {m['last_7d']} (7 Tage), "
+                        f"{m['last_30d']} (30 Tage)"),
+        ("Älteste / neueste", f"{when(m['oldest_arrived'])} / {when(m['last_arrived'])}"),
+        ("Empfangen", c["received"]), ("Duplikate", c["duplicate"]), ("Viren", c["virus"]),
+        ("Ignoriert", c["ignored"]),
+        ("Größe", f"{size_text(s['original'])} (gespeichert {size_text(s['stored'])}, "
+                  f"Datenbank {size_text(s['database'])}"
+                  + (f", Index {size_text(s['index'])})" if s["index"] is not None else ")")),
+        ("Store", f"{size_text(store['used'])} belegt, {size_text(store['available'])} frei" if store else "–"),
+        ("Mails je Tag", f"{r['per_day_week']} (7 Tage), {r['per_day_month']} (30 Tage), {r['trend']}"),
+        ("Platz reicht", f"{r['days_left']:.0f} Tage" if r["days_left"] is not None else "–"),
+        ("Warteschlange", f"{q['spool']} im Spool, {q['error']} im Fehlerverzeichnis"),
+        ("Löschen nach Ablauf", "an" if doc["jobs"]["purge_enabled"] else "aus"),
+        ("Letzter Löschlauf", when(doc["jobs"]["purge_last"])),
+        ("Letzte Prüfung", "–" if not doc["verify"] else
+         f"{when(doc['verify']['time'])}, {doc['verify']['checked']} geprüft, {doc['verify']['failed']} Fehler"),
+        ("Archiv öffnen", doc["url"] or "–"),
+    ]
+    for key, value in lines:
+        log(f"{key + ':':<22}{value}")
+    return 0
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="havora-archive", description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -489,6 +635,8 @@ def main(argv=None):
     lh.add_argument("action", choices=["list", "add", "remove"])
     lh.add_argument("address", nargs="?")
     sub.add_parser("info", help="Kennzahlen als JSON")
+    st = sub.add_parser("stats", help="Kennzahlen der Statusseite (nur aggregiert)")
+    st.add_argument("--json", action="store_true", help="Ausgabe als JSON")
     # für havora module purge (module.yaml: retention, hooks.purge)
     sub.add_parser("retention-check", help="Exit 1, solange Mails in der Frist liegen (havora module purge)")
     sub.add_parser("purge-hook", help="Aufräumen bei havora module purge (AD-Gruppen, Zustand)")
@@ -498,7 +646,7 @@ def main(argv=None):
         return 1
     try:
         return {"setup": cmd_setup, "verify": cmd_verify, "export": cmd_export,
-                "legal-hold": cmd_legal_hold, "info": cmd_info,
+                "legal-hold": cmd_legal_hold, "info": cmd_info, "stats": cmd_stats,
                 "retention-check": cmd_retention_check, "purge-hook": cmd_purge_hook}[args.cmd](args)
     except (Fail, subprocess.SubprocessError, OSError, KeyError, ValueError, safefs.SafeFsError) as e:
         print(f"havora-archive: {e}", file=sys.stderr)

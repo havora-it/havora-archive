@@ -17,7 +17,7 @@
 # sichtbar); keine lokale Anmeldung, gefälschter Remote-User wirkungslos,
 # Ports nur für die vorgesehenen Dienstnutzer; Löschen vor Ablauf nicht
 # möglich (piler, WebUI, pilerpurge, Frist verkürzen); Integritätsprüfung
-# erkennt ein geändertes Bit; Export (Z3); Spool bei ausgefallenem piler,
+# erkennt ein geändertes Bit; Kennzahlen (stats); Export (Z3); Spool bei ausgefallenem piler,
 # Socket-Aktivierung (Neustart der Brücke ohne 451), 451 und CRIT ohne
 # Socket, danach WARN (Milter-Fehler bei Stalwart); purge verweigert
 # (Aufbewahrungspflicht); Wiederherstellung aus einem Snapshot (archive*
@@ -153,6 +153,7 @@ check "Senden: Systemmails der Module (havora-smtp-identity, havora-smtp-vault �
 check "Alle Nutzermails im Archiv (587, 465, Webmailer, 25)" ae wait
 check "Systemmails nur mit archive.system_mail im Archiv (ADR 0028)" ae system-check
 check "Envelope-Empfänger (auch Bcc) im Archiv" ae envelope
+check "havora-archive stats: plausible Zahlen, keine Adressen oder Betreffs" ae stats
 check "Interne Mail Byte für Byte unverändert" ae unchanged intern
 check "Ausgehende Mail beim Test-SMTP angekommen (Archiv hält nichts auf)" sut "timeout 120 sh -c 'until grep -rlq archiv-aussen /root/smtp-sink; do sleep 5; done'"
 

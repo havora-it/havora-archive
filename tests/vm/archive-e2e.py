@@ -882,6 +882,41 @@ def step_restore():
     print(f"OK {count} Mails wie im Snapshot, Mail danach nicht mehr da, verify: {done.stdout.strip()}")
 
 
+def step_stats():
+    """havora-archive stats nach den ersten Mails: plausible Zahlen, keine Inhalte."""
+    done = subprocess.run(["havora-archive", "stats", "--json"], capture_output=True, text=True)
+    if done.returncode != 0:
+        fail(f"stats: {done.stderr.strip()[-300:]}")
+    if "@" in done.stdout or any(m["subject"] in done.stdout for m in state()["mails"].values()):
+        fail("stats enthält Adressen oder Betreffs")
+    doc = json.loads(done.stdout)
+    (total,) = sql("SELECT COUNT(*) FROM metadata WHERE deleted = 0;")[0]
+    m, c, s = doc["messages"], doc["counters"], doc["size"]
+    # nur die Testmails, die wirklich im Archiv sind (Journaling prüft wait)
+    sent = sum(1 for mail in state()["mails"].values() if archived(mail["subject"]) is not None)
+    problems = []
+    if m["total"] != int(total) or m["total"] < sent:
+        problems.append(f"total {m['total']} (Datenbank {total}, Testmails im Archiv {sent})")
+    if not m["last_24h"] >= sent or m["last_30d"] < m["last_24h"]:
+        problems.append(f"Fenster {m['last_hour']}/{m['last_24h']}/{m['last_7d']}/{m['last_30d']}")
+    if c["received"] < m["total"]:
+        problems.append(f"counter.rcvd {c['received']} < {m['total']}")
+    if not (s["original"] > 0 and s["stored"] > 0 and s["database"] > 0):
+        problems.append(f"Größen {s}")
+    store = doc["storage"]["store"]
+    if not store or store["used"] <= 0 or store["available"] <= 0:
+        problems.append(f"Store {store}")
+    if doc["queue"]["error"]:
+        problems.append(f"{doc['queue']['error']} Mails in error/")
+    if doc["url"] != f"https://{archive_host()}/":
+        problems.append(f"url {doc['url']}")
+    if problems:
+        fail("stats unplausibel: " + "; ".join(problems))
+    print(f"OK stats: {m['total']} Mails, rcvd {c['received']}, Duplikate {c['duplicate']}, "
+          f"{s['original']} B original / {s['stored']} B gespeichert, Datenbank {s['database']} B, "
+          f"Store {store['used']} B belegt, Spool {doc['queue']['spool']}, Reichweite {doc['rate']['days_left']} Tage")
+
+
 def step_count():
     print(f"OK {sql('SELECT COUNT(*) FROM metadata;')[0][0]} Mails im Archiv")
 
@@ -897,7 +932,7 @@ def main():
              "forged-remote-user": step_forged_remote_user, "delete-denied": step_delete_denied,
              "webui-delete": lambda: step_webui_delete_denied(*args), "tamper": step_tamper,
              "export": step_export, "spool": step_spool, "journal-down": step_journal_down,
-             "journal-restart": step_journal_restart, "count": step_count,
+             "journal-restart": step_journal_restart, "count": step_count, "stats": step_stats,
              "retention": step_retention, "runtime-rights": step_runtime_rights,
              "retention-change": lambda: step_retention_change(*args), "snapshot": step_snapshot, "restore": step_restore}
     steps[sys.argv[1]]()
