@@ -19,7 +19,11 @@ import test_module
 open("/tmp/config-site.php", "w").write(test_module.render("config-site.php.j2"))
 PY
 php -l /tmp/config-site.php
-python3 -m pytest -q -p no:cacheprovider tests
+# havora.safefs aus havora-core (>= 0.79.0) für die Tests: Klon von
+# freehold-core (HAVORA_CORE_SRC; der Workflow klont main, lokal
+# tests/run-in-container.sh mit HAVORA_CORE_SRC)
+PYTHONPATH="${HAVORA_CORE_SRC:?HAVORA_CORE_SRC fehlt: Klon von freehold-core (havora.safefs)}" \
+	python3 -m pytest -q -p no:cacheprovider tests
 dpkg-buildpackage -us -uc -b >/dev/null
 lintian --fail-on error,warning ../havora-archive_*.deb
 # Platzhalter für havora-core, havora-host, havora-identity, havora-mariadb, havora-proxy
@@ -45,5 +49,6 @@ test -x /usr/sbin/havora-archive
 u=/usr/lib/systemd/system
 systemd-analyze verify $u/havora-archive-setup.service $u/havora-archive-setup.timer \
 	$u/havora-archive-setup-refresh.service $u/havora-archive-verify.service $u/havora-archive-verify.timer
-havora-archive --help >/dev/null
+# havora.safefs aus dem Klon von freehold-core (havora-core ist hier ein Platzhalter)
+HAVORA_CORE_LIB="$HAVORA_CORE_SRC" havora-archive --help >/dev/null
 echo "Installationstest OK"

@@ -1,3 +1,17 @@
+havora-archive (0.4.2) unstable; urgency=medium
+
+  * setup (Timer, root): Die CA des DC (tls/dc-ca.pem) wird über
+    havora.safefs (havora-core >= 0.79.0) geschrieben: Temp-Datei mit
+    Zufallsnamen statt des festen tls/dc-ca.tmp, Besitzer und Rechte per
+    Deskriptor, kein Folgen von Symlinks in /srv/hv/archive (hv-archive)
+    bzw. beim Lesen von ca.pem im Home von hv-identity. Bisher konnte
+    hv-archive mit einem Symlink tls/dc-ca.tmp oder tls eine beliebige Datei
+    als root überschreiben und sich übereignen lassen.
+  * Tests: Angriffstests mit Symlinks (als root im CI-Container); die CI
+    holt dafür freehold-core (HAVORA_CORE_SRC).
+
+ -- Thorsten Spille <thorsten.spille@gmail.com>  Sat, 07 Nov 2026 18:59:36 +0100
+
 havora-archive (0.4.1) unstable; urgency=medium
 
   * Status „Archiv Integrität“: Neu eingerichtet ohne WARN. Bis zur ersten
