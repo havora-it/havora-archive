@@ -1,0 +1,3 @@
+# Ziel der datenabhängigen System-Units, liefert havora-host (havora-core 0.80.0,
+# ADR 0005 Nachtrag 2026-11-07)
+systemd-service-file-refers-to-unusual-wantedby-target havora-data-unlocked.target [usr/lib/systemd/system/havora-archive-setup.service]
