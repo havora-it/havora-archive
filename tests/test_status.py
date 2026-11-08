@@ -119,3 +119,37 @@ def test_journal_socket_and_milter_errors(tmp_path):
     assert state == 1 and "3 Milter-Fehler" in text and "milter_errors=3;1" in text
     state, text = run(tmp_path)["Archiv Journal"]
     assert state == 0 and "milter_errors=0;1" in text
+
+
+def test_unit_states_one_systemctl_call(tmp_path):
+    """Zustände der Units mit einem systemctl show (Blöcke je Unit, Reihenfolge der Argumente)."""
+    import importlib.machinery
+    import importlib.util
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    log = tmp_path / "calls"
+    fake = bindir / "systemctl"
+    fake.write_text(f"""#!/bin/sh
+echo "$*" >>{log}
+first=1
+for a in "$@"; do
+	case $a in *.service|*.socket) ;; *) continue ;; esac
+	[ $first = 1 ] || echo
+	first=0
+	case $a in *piler*) echo ActiveState=failed ;; *) echo ActiveState=active ;; esac
+done
+""")
+    fake.chmod(0o755)
+    loader = importlib.machinery.SourceFileLoader("archive_status", str(STATUS))
+    spec = importlib.util.spec_from_loader("archive_status", loader)
+    module = importlib.util.module_from_spec(spec)
+    old_path = os.environ["PATH"]
+    os.environ["PATH"] = f"{bindir}:{old_path}"
+    os.environ.pop("HAVORA_ARCHIVE_UNITS", None)
+    try:
+        loader.exec_module(module)
+        states = module.unit_states()
+    finally:
+        os.environ["PATH"] = old_path
+    assert states == {u: ("failed" if "piler" in u else "active") for u in module.UNITS + [module.SOCKET]}
+    assert len(log.read_text().splitlines()) == 1

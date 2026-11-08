@@ -1,3 +1,14 @@
+havora-archive (0.5.2) unstable; urgency=medium
+
+  * havora status schneller (Statusprüfung bin/status, auf der Test-VM
+    0,75 s → 0,3 s): havora-archive info stellt die fünf Abfragen des
+    Laufzeitkontos in einem Aufruf des MariaDB-Clients (vorher je ein
+    podman exec, rund 0,1 s); die Trigger bleiben eine Abfrage als
+    Eigentümer (2 statt 6 podman exec). Die Zustände der Units holt
+    bin/status mit einem systemctl show statt vier. Ausgabe unverändert.
+
+ -- Thorsten Spille <thorsten.spille@gmail.com>  Sun, 08 Nov 2026 23:55:00 +0100
+
 havora-archive (0.5.1) unstable; urgency=medium
 
   * export (root, von Hand): Das ZIP entsteht neu mit O_EXCL|O_NOFOLLOW im

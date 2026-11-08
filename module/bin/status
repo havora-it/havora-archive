@@ -70,15 +70,19 @@ def unit_states():
     forced = os.environ.get("HAVORA_ARCHIVE_UNITS")
     if forced:
         return json.loads(forced)
-    states = {}
-    for unit in UNITS + [SOCKET]:
-        try:
-            done = subprocess.run(["systemctl", "--user", "-M", f"{USER}@", "show", "-P", "ActiveState", unit],
-                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
-            states[unit] = done.stdout.strip() or "unbekannt"
-        except (OSError, subprocess.TimeoutExpired):
-            states[unit] = "unbekannt"
-    return states
+    units = UNITS + [SOCKET]
+    # Ein systemctl show für alle Units: je Unit ein Block in der Reihenfolge
+    # der Argumente, getrennt durch eine Leerzeile
+    try:
+        done = subprocess.run(["systemctl", "--user", "-M", f"{USER}@", "show", "-p", "ActiveState", *units],
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return {unit: "unbekannt" for unit in units}
+    blocks = [b for b in done.stdout.strip().split("\n\n")] if done.stdout.strip() else []
+    if done.returncode != 0 or len(blocks) != len(units):
+        return {unit: "unbekannt" for unit in units}
+    return {unit: block.strip().partition("ActiveState=")[2].strip() or "unbekannt"
+            for unit, block in zip(units, blocks)}
 
 
 def archive_info():
