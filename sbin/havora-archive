@@ -30,6 +30,7 @@ Ergebnisse für havora status unter /var/lib/havora-archive/.
 import argparse
 import csv
 import datetime
+import errno
 import hashlib
 import io
 import json
@@ -37,6 +38,7 @@ import os
 import pwd
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -292,6 +294,61 @@ def date_arg(text):
     return datetime.date.fromisoformat(text)
 
 
+EML = re.compile(r"^[0-9]+\.eml$")
+
+
+def export_files(root):
+    """Mails (<id>.eml) unter root (export/data, von piler beschrieben) als relative Pfade, ohne Symlink-Folge."""
+    found = []
+    with safefs.opendir(str(root)) as d:
+        for dirpath, _dirs, names, _fd in os.fwalk(".", dir_fd=d.fd):
+            for name in names:
+                if EML.match(name):
+                    found.append(os.path.normpath(os.path.join(dirpath, name)))
+    return sorted(found, key=lambda rel: int(Path(rel).stem))
+
+
+def read_export_file(root, rel):
+    """Eine Mail aus dem Export lesen: Verzeichnisse und Datei per O_NOFOLLOW, nur reguläre Datei
+    mit genau einem harten Link (sonst gelangte z. B. eine Datei von root ins Zip)."""
+    *parts, name = Path(rel).parts
+    dirs = [safefs.opendir(str(root))]
+    try:
+        for part in parts:
+            dirs.append(dirs[-1].opendir(part))
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dirs[-1].fd)
+        except OSError as e:
+            if e.errno == errno.ELOOP:
+                raise Fail(f"{root / rel}: ist ein Symlink; Export abgebrochen") from None
+            raise
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise Fail(f"{root / rel}: keine reguläre Datei; Export abgebrochen")
+            if st.st_nlink != 1:
+                raise Fail(f"{root / rel}: Datei hat mehrere harte Links; Export abgebrochen")
+            return f.read()
+    finally:
+        for d in reversed(dirs):
+            d.close()
+
+
+def remove_tree(path):
+    """Verzeichnis path entfernen, ohne Symlinks zu folgen (auch nicht in den Verzeichnissen davor)."""
+    try:
+        d = safefs.opendir(str(path.parent))
+    except (FileNotFoundError, safefs.SafeFsError):
+        return
+    with d:
+        try:
+            st = os.stat(path.name, dir_fd=d.fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        if stat.S_ISDIR(st.st_mode):
+            shutil.rmtree(path.name, dir_fd=d.fd, ignore_errors=True)
+
+
 def cmd_export(args):
     if args.address and not ADDRESS.match(args.address):
         raise Fail(f"ungültige Adresse: {args.address}")
@@ -299,7 +356,7 @@ def cmd_export(args):
     if stop < start:
         raise Fail("--to liegt vor --from")
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    out = Path(args.out or f"/srv/hv/archive/export/havora-archiv-export-{stamp}.zip")
+    out = Path(os.path.abspath(args.out or HOME / "export" / f"havora-archiv-export-{stamp}.zip"))
     work_host = HOME / "export" / "data" / f".export-{stamp}"
     work = f"/var/piler/export/.export-{stamp}"
     flags = f"-a {start:%Y.%m.%d} -b {stop:%Y.%m.%d} -D 1000000"
@@ -311,8 +368,8 @@ def cmd_export(args):
         if "verification FAILED" in text:
             raise Fail("Prüfsumme stimmt bei mindestens einer Mail nicht (havora-archive verify): " +
                        ", ".join(re.findall(r"FAILED\. (\S+)", text)[:10]))
-        files = sorted(work_host.rglob("*.eml"), key=lambda p: int(p.stem))
-        ids = [p.stem for p in files]
+        files = export_files(work_host) if safefs.stat(str(work_host)) is not None else []
+        ids = [Path(rel).stem for rel in files]
         meta = {}
         if ids:
             query = ("SELECT m.id, m.piler_id, m.message_id, m.arrived, m.sent, m.`from`, "
@@ -321,50 +378,74 @@ def cmd_export(args):
                      f"WHERE m.id IN ({','.join(str(int(i)) for i in ids)}) GROUP BY m.id;")
             for r in rows(query):
                 meta[r[0]] = r
-        out.parent.mkdir(parents=True, exist_ok=True)
         sums = []
-        index = io.StringIO()
-        w = csv.writer(index, delimiter=";", lineterminator="\r\n")
-        w.writerow(["datei", "archiv_id", "piler_id", "message_id", "eingang_utc", "gesendet_utc", "absender",
-                    "empfaenger", "betreff", "sha256_archiv", "sha256_datei", "aufbewahrung_bis_utc"])
-        utc = lambda ts: datetime.datetime.fromtimestamp(int(ts), datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")  # noqa: E731
-        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-            for p in files:
-                data = p.read_bytes()
-                name = f"mails/{int(p.stem):010d}.eml"
-                digest = hashlib.sha256(data).hexdigest()
-                z.writestr(name, data)
-                sums.append(f"{digest}  {name}")
-                m = meta.get(p.stem, [p.stem] + [""] * 9)
-                w.writerow([name, m[0], m[1], m[2], utc(m[3]) if m[3] else "", utc(m[4]) if m[4] else "",
-                            m[5], m[6], m[7], m[8], digest, utc(m[9]) if m[9] else ""])
-            z.writestr("index.csv", index.getvalue().encode("utf-8-sig"))
-            sums.append(f"{hashlib.sha256(index.getvalue().encode('utf-8-sig')).hexdigest()}  index.csv")
-            readme = (
-                "Export aus dem Mailarchiv (Havora Workspace, havora-archive auf Basis von mailpiler)\n"
-                f"Erstellt: {datetime.datetime.now().astimezone():%Y-%m-%d %H:%M:%S %z}\n"
-                f"Zeitraum (Eingang): {start} bis {stop}\n"
-                f"Adresse: {args.address or 'alle'}\n"
-                f"Anzahl Mails: {len(files)}\n\n"
-                "mails/: je Mail eine Datei im Format RFC 5322 (EML), wie archiviert. Vorangestellt\n"
-                "  X-Piler-Envelope-To (Envelope-Empfänger, auch Bcc) und X-Havora-Journal\n"
-                "  (Envelope-Absender, Eingang beim Mailserver).\n"
-                "index.csv: Metadaten je Mail (Semikolon, UTF-8); sha256_archiv ist die beim\n"
-                "  Archivieren gespeicherte Prüfsumme, sha256_datei die der Datei im Export.\n"
-                "SHA256SUMS: Prüfsummen aller Dateien (sha256sum -c SHA256SUMS).\n")
-            z.writestr("LIESMICH.txt", readme)
-            sums.append(f"{hashlib.sha256(readme.encode()).hexdigest()}  LIESMICH.txt")
-            z.writestr("SHA256SUMS", "\n".join(sums) + "\n")
-        os.chmod(out, 0o600)
-        digest = hashlib.sha256(out.read_bytes()).hexdigest()
+        # Zieldatei neu (O_EXCL|O_NOFOLLOW) im per Deskriptor geöffneten
+        # Verzeichnis: export/ gehört hv-archive; nie über einen Symlink
+        # schreiben, nie eine vorhandene Datei ersetzen
+        with safefs.opendir(str(out.parent), create=(0o700, 0, 0)) as outdir:
+            try:
+                fd = os.open(out.name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                             dir_fd=outdir.fd)
+            except FileExistsError:
+                raise Fail(f"{out} gibt es schon (Symlink oder älterer Export); anderen Namen mit --out") from None
+            try:
+                with os.fdopen(fd, "w+b") as f:
+                    os.fchmod(f.fileno(), 0o600)
+                    write_export_zip(f, work_host, files, meta, sums, start, stop, args.address)
+                    f.flush()
+                    os.fsync(f.fileno())
+                    f.seek(0)
+                    h = hashlib.sha256()
+                    for block in iter(lambda: f.read(1 << 20), b""):
+                        h.update(block)
+                    digest = h.hexdigest()
+            except BaseException:
+                os.unlink(out.name, dir_fd=outdir.fd)
+                raise
         log(f"Export: {out} ({len(files)} Mails), SHA-256 {digest}")
         save("export.json", {"time": time.time(), "file": str(out), "count": len(files), "sha256": digest,
                              "from": str(start), "to": str(stop), "address": args.address})
         return 0
     finally:
         in_piler(f"rm -rf {work}")
-        if work_host.exists():
-            shutil.rmtree(work_host, ignore_errors=True)
+        remove_tree(work_host)
+
+
+def write_export_zip(f, work_host, files, meta, sums, start, stop, address):
+    """Zip des Exports in die geöffnete Datei f: Mails, index.csv, LIESMICH.txt, SHA256SUMS."""
+    index = io.StringIO()
+    w = csv.writer(index, delimiter=";", lineterminator="\r\n")
+    w.writerow(["datei", "archiv_id", "piler_id", "message_id", "eingang_utc", "gesendet_utc", "absender",
+                "empfaenger", "betreff", "sha256_archiv", "sha256_datei", "aufbewahrung_bis_utc"])
+    utc = lambda ts: datetime.datetime.fromtimestamp(int(ts), datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")  # noqa: E731
+    with zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED) as z:
+        for rel in files:
+            data = read_export_file(work_host, rel)
+            stem = Path(rel).stem
+            name = f"mails/{int(stem):010d}.eml"
+            digest = hashlib.sha256(data).hexdigest()
+            z.writestr(name, data)
+            sums.append(f"{digest}  {name}")
+            m = meta.get(stem, [stem] + [""] * 9)
+            w.writerow([name, m[0], m[1], m[2], utc(m[3]) if m[3] else "", utc(m[4]) if m[4] else "",
+                        m[5], m[6], m[7], m[8], digest, utc(m[9]) if m[9] else ""])
+        z.writestr("index.csv", index.getvalue().encode("utf-8-sig"))
+        sums.append(f"{hashlib.sha256(index.getvalue().encode('utf-8-sig')).hexdigest()}  index.csv")
+        readme = (
+            "Export aus dem Mailarchiv (Havora Workspace, havora-archive auf Basis von mailpiler)\n"
+            f"Erstellt: {datetime.datetime.now().astimezone():%Y-%m-%d %H:%M:%S %z}\n"
+            f"Zeitraum (Eingang): {start} bis {stop}\n"
+            f"Adresse: {address or 'alle'}\n"
+            f"Anzahl Mails: {len(files)}\n\n"
+            "mails/: je Mail eine Datei im Format RFC 5322 (EML), wie archiviert. Vorangestellt\n"
+            "  X-Piler-Envelope-To (Envelope-Empfänger, auch Bcc) und X-Havora-Journal\n"
+            "  (Envelope-Absender, Eingang beim Mailserver).\n"
+            "index.csv: Metadaten je Mail (Semikolon, UTF-8); sha256_archiv ist die beim\n"
+            "  Archivieren gespeicherte Prüfsumme, sha256_datei die der Datei im Export.\n"
+            "SHA256SUMS: Prüfsummen aller Dateien (sha256sum -c SHA256SUMS).\n")
+        z.writestr("LIESMICH.txt", readme)
+        sums.append(f"{hashlib.sha256(readme.encode()).hexdigest()}  LIESMICH.txt")
+        z.writestr("SHA256SUMS", "\n".join(sums) + "\n")
 
 
 # --- legal hold ---------------------------------------------------------------

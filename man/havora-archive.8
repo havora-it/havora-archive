@@ -58,6 +58,8 @@ Export für die Betriebsprüfung (Datenträgerüberlassung, Z3): ZIP mit einer
 EML-Datei je Mail, index.csv (Metadaten, Prüfsummen), LIESMICH.txt und
 SHA256SUMS. Auswahl nach Eingangsdatum, optional nach Adresse (Absender
 oder Empfänger, auch Envelope). Vorgabe-Ziel /srv/hv/archive/export.
+Eine vorhandene Zieldatei (auch ein Symlink) wird nicht ersetzt; Mails im
+Export, die Symlinks oder harte Links sind, brechen den Export ab.
 .TP
 .B legal-hold
 Adressen, deren Mails auch nach Ablauf der Frist nicht gelöscht werden.

@@ -270,3 +270,141 @@ def test_copy_dc_ca_symlink_source(tmp_path, monkeypatch):
     with pytest.raises(Exception, match="Symlink"):
         cli.copy_dc_ca()
     assert not (home / "tls" / "dc-ca.pem").exists()
+
+
+# --- export (root, von Hand): Zip in /srv/hv/archive/export (hv-archive),
+# Mails aus export/data, das der Container von piler (hv-archive) beschreibt
+import argparse  # noqa: E402
+import datetime  # noqa: E402
+import zipfile  # noqa: E402
+
+STAMP = "20261108-100000"
+
+
+def export_setup(tmp_path, monkeypatch, mails=None, out=None):
+    home, outside = tmp_path / "home", tmp_path / "outside"
+    for d in (home, home / "export", home / "export" / "data", outside):
+        d.mkdir()
+    for d in (home, home / "export", home / "export" / "data"):
+        os.chown(d, ATTACKER, ATTACKER)
+    os.chmod(outside, 0o755)
+    victim = outside / "victim"
+    victim.write_text("GEHEIM")
+    os.chmod(victim, 0o644)
+    monkeypatch.setattr(cli, "HOME", home)
+    monkeypatch.setattr(cli, "STATE", tmp_path / "state")
+    monkeypatch.setattr(cli.time, "strftime", lambda fmt, *a: STAMP)
+    monkeypatch.setattr(cli, "rows", lambda q: [])
+    work = home / "export" / "data" / f".export-{STAMP}"
+    calls = []
+
+    def in_piler(script, timeout=7200):
+        # pilerexport im Container: legt die Mails als hv-archive an
+        calls.append(script)
+        if "pilerexport" in script and work.parent.is_dir():
+            work.mkdir(exist_ok=True)
+            os.chown(work, ATTACKER, ATTACKER, follow_symlinks=False)
+            for name, make in (mails or {"1.eml": b"Mail 1", "2.eml": b"Mail 2"}).items():
+                if callable(make):
+                    make(work / name)
+                else:
+                    (work / name).write_bytes(make)
+                    os.chown(work / name, ATTACKER, ATTACKER)
+
+        class R:
+            stdout, stderr, returncode = b"exported: 2", b"", 0
+        return R()
+
+    monkeypatch.setattr(cli, "in_piler", in_piler)
+    args = argparse.Namespace(address=None, date_from=datetime.date(2026, 1, 1),
+                              date_to=datetime.date(2026, 12, 31), out=str(out) if out else None)
+    return home, outside, victim, args, calls
+
+
+def secret_exported(*dirs):
+    for d in dirs:
+        for p in d.rglob("*.zip"):
+            if p.is_symlink() or not p.is_file():
+                continue
+            try:
+                with zipfile.ZipFile(p) as z:
+                    if any(b"GEHEIM" in z.read(n) for n in z.namelist()):
+                        return True
+            except zipfile.BadZipFile:
+                pass
+    return False
+
+
+def victim_untouched(victim):
+    st = victim.stat()
+    return victim.read_text() == "GEHEIM" and (st.st_uid, st.st_mode & 0o777) == (0, 0o644)
+
+
+@needs_root
+def test_export(tmp_path, monkeypatch):
+    home, _, _, args, _ = export_setup(tmp_path, monkeypatch)
+    assert cli.cmd_export(args) == 0
+    out = home / "export" / f"havora-archiv-export-{STAMP}.zip"
+    st = out.stat()
+    assert (st.st_uid, st.st_mode & 0o777) == (0, 0o600)
+    with zipfile.ZipFile(out) as z:
+        assert z.read("mails/0000000001.eml") == b"Mail 1" and "SHA256SUMS" in z.namelist()
+    assert not (home / "export" / "data" / f".export-{STAMP}").exists()
+
+
+@needs_root
+@pytest.mark.parametrize("link", ["symlink", "hardlink"])
+def test_export_mail_link(tmp_path, monkeypatch, link):
+    """Mail im Export als Symlink bzw. harter Link auf eine Datei von root: nicht ins Zip."""
+    victim = tmp_path / "outside" / "victim"
+
+    def make(p):
+        if link == "symlink":
+            p.symlink_to(victim)
+        else:
+            os.link(victim, p)
+
+    home, outside, victim, args, _ = export_setup(tmp_path, monkeypatch, mails={"1.eml": b"Mail 1", "2.eml": make})
+    with pytest.raises((cli.Fail, cli.safefs.SafeFsError), match="Symlink|harte"):
+        cli.cmd_export(args)
+    assert victim_untouched(victim) and not secret_exported(home, outside)
+    # unvollständiges Zip bleibt nicht liegen
+    assert list((home / "export").glob("*.zip")) == []
+
+
+@needs_root
+def test_export_out_symlink(tmp_path, monkeypatch):
+    """Zieldatei als Symlink auf eine Datei von root: wird nicht überschrieben."""
+    out = tmp_path / "home" / "export" / "x.zip"
+    home, outside, victim, args, _ = export_setup(tmp_path, monkeypatch, out=out)
+    out.symlink_to(victim)
+    with pytest.raises((cli.Fail, cli.safefs.SafeFsError)):
+        cli.cmd_export(args)
+    assert victim_untouched(victim) and out.is_symlink()
+
+
+@needs_root
+def test_export_dir_symlink(tmp_path, monkeypatch):
+    """export/ als Symlink auf ein Verzeichnis von root: kein Zip dort."""
+    home, outside, victim, args, _ = export_setup(tmp_path, monkeypatch)
+    data = home / "export" / "data"
+    (home / "export").rename(home / "export.alt")
+    (home / "export").symlink_to(outside)
+    with pytest.raises((cli.Fail, cli.safefs.SafeFsError), match="Symlink"):
+        cli.cmd_export(args)
+    assert sorted(p.name for p in outside.iterdir()) == ["victim"] and victim_untouched(victim)
+    assert not data.exists()
+
+
+@needs_root
+def test_export_cleanup_data_symlink(tmp_path, monkeypatch):
+    """export/data als Symlink: das Aufräumen löscht nichts außerhalb."""
+    home, outside, victim, args, _ = export_setup(tmp_path, monkeypatch)
+    keep = outside / f".export-{STAMP}"
+    keep.mkdir()
+    (keep / "wichtig").write_text("root")
+    (home / "export" / "data").rmdir()
+    (home / "export" / "data").symlink_to(outside)
+    with pytest.raises((cli.Fail, cli.safefs.SafeFsError)):
+        cli.cmd_export(args)
+    assert (keep / "wichtig").read_text() == "root" and victim_untouched(victim)

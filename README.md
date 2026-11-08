@@ -72,7 +72,7 @@ havora-archive purge-hook               für havora module purge (selbst angeleg
 havora logs archive-piler | archive-journal | archive-index | archive-schema
 ```
 
-Export (Z3): ZIP mit `mails/<id>.eml` (wie archiviert), `index.csv` (Semikolon, UTF-8 mit BOM: Eingang, Absender, Empfänger samt Envelope, Betreff, Message-ID, Prüfsummen, Aufbewahrung), `SHA256SUMS`, `LIESMICH.txt`; Vorgabe-Ziel `/srv/hv/archive/export` (Dataset `archive/export`, 0600).
+Export (Z3): ZIP mit `mails/<id>.eml` (wie archiviert), `index.csv` (Semikolon, UTF-8 mit BOM: Eingang, Absender, Empfänger samt Envelope, Betreff, Message-ID, Prüfsummen, Aufbewahrung), `SHA256SUMS`, `LIESMICH.txt`; Vorgabe-Ziel `/srv/hv/archive/export` (Dataset `archive/export`, 0600). Das ZIP entsteht neu (O_EXCL|O_NOFOLLOW) im per Deskriptor geöffneten Zielverzeichnis, eine vorhandene Datei wird nicht ersetzt; die Mails aus `export/data` (vom Container beschrieben) liest havora-archive über havora.safefs ohne Symlink-Folge und nur als reguläre Dateien mit genau einem harten Link, sonst bricht der Export ab.
 
 `stats` übernimmt die Statusseite der mailpiler-Oberfläche (Admin → Status, `webui/model/health/health.php`), damit Admins dafür nicht in mailpiler müssen (Anzeige in havora-admin unter „Archiv“). Nur Zahlen und Zeitpunkte, keine Adressen, Betreffs oder Fehlertexte; Datenbank nur mit dem Laufzeitkonto.
 
