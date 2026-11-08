@@ -7,7 +7,7 @@ havora-archive (0.5.2) unstable; urgency=medium
     Eigentümer (2 statt 6 podman exec). Die Zustände der Units holt
     bin/status mit einem systemctl show statt vier. Ausgabe unverändert.
 
- -- Thorsten Spille <thorsten.spille@gmail.com>  Mon, 09 Nov 2026 00:05:00 +0100
+ -- Thorsten Spille <thorsten.spille@gmail.com>  Sun, 08 Nov 2026 23:55:00 +0100
 
 havora-archive (0.5.1) unstable; urgency=medium
 
