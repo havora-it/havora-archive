@@ -534,19 +534,26 @@ def cmd_purge_hook(args):
 # --- info ---------------------------------------------------------------------
 
 def info():
-    (total, last, oldest, minimum, expired) = rows(
+    # Ein Aufruf des MariaDB-Clients für alle Abfragen des Laufzeitkontos (je
+    # podman exec rund 0,1 s, havora status ruft info bei jedem Lauf): jede
+    # Abfrage ist ein Aggregat und liefert genau eine Zeile, in dieser Reihenfolge
+    found = rows(
         "SELECT COUNT(*), IFNULL(MAX(arrived), 0), IFNULL(MIN(arrived), 0), IFNULL(MIN(retained), 0), "
-        "IFNULL(SUM(retained < UNIX_TIMESTAMP()), 0) FROM metadata WHERE deleted = 0;")[0]
+        "IFNULL(SUM(retained < UNIX_TIMESTAMP()), 0) FROM metadata WHERE deleted = 0;\n"
+        "SELECT IFNULL((SELECT `value` FROM `option` WHERE `key` = 'enable_purge'), '0');\n"
+        "SELECT COUNT(*) FROM legal_hold;\n"
+        "SELECT COUNT(*) FROM user WHERE password <> '!havora-sso-only';\n"
+        "SELECT COUNT(*) FROM metadata WHERE deleted = 0 AND retained < "
+        f"UNIX_TIMESTAMP(MAKEDATE(YEAR(FROM_UNIXTIME(arrived)) + {int(conf()['retention_years'])} + 1, 1));\n")
+    if len(found) != 5:
+        raise Fail(f"SQL: {len(found)} statt 5 Zeilen für info")
+    (total, last, oldest, minimum, expired), (purge,), (holds,), (local_open,), (short,) = found
+    holds = int(holds)
     # Trigger als Eigentümer: Ob information_schema.TRIGGERS sie einem Konto
     # ohne TRIGGER-Recht zeigt, hängt von der MariaDB-Version ab (11.8: ja)
     triggers = sorted(r[0] for r in rows(
         "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() "
         "AND TRIGGER_NAME LIKE 'havora\\_%';", owner=True))
-    (purge,) = rows("SELECT IFNULL((SELECT `value` FROM `option` WHERE `key` = 'enable_purge'), '0');")[0]
-    holds = int(rows("SELECT COUNT(*) FROM legal_hold;")[0][0])
-    (local_open,) = rows("SELECT COUNT(*) FROM user WHERE password <> '!havora-sso-only';")[0]
-    (short,) = rows("SELECT COUNT(*) FROM metadata WHERE deleted = 0 AND retained < "
-                    f"UNIX_TIMESTAMP(MAKEDATE(YEAR(FROM_UNIXTIME(arrived)) + {int(conf()['retention_years'])} + 1, 1));")[0]
     return {"total": int(total), "last_arrived": int(last), "oldest_arrived": int(oldest),
             "min_retained": int(minimum), "expired": int(expired or 0), "triggers": triggers,
             "purge_enabled": purge == "1", "legal_holds": holds, "local_accounts_open": int(local_open),
