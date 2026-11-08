@@ -1,3 +1,19 @@
+havora-archive (0.5.1) unstable; urgency=medium
+
+  * export (root, von Hand): Das ZIP entsteht neu mit O_EXCL|O_NOFOLLOW im
+    über havora.safefs geöffneten Zielverzeichnis (export/ gehört
+    hv-archive) und ersetzt keine vorhandene Datei; die Prüfsumme kommt aus
+    derselben Datei. Die Mails aus export/data (vom Container von piler
+    beschrieben) liest export ohne Symlink-Folge und nur als reguläre
+    Datei mit genau einem harten Link, sonst bricht der Export ab; das
+    Arbeitsverzeichnis verschwindet per Deskriptor. Bisher folgten ZipFile,
+    chmod, rglob/read_bytes und rmtree Symlinks, die hv-archive anlegen
+    kann. Vorgabe-Ziel wie bisher /srv/hv/archive/export.
+  * Tests: Angriffstests mit Symlinks und harten Links (als root im
+    CI-Container, Verzeichnisse an uid 65534).
+
+ -- Thorsten Spille <thorsten.spille@gmail.com>  Sun, 08 Nov 2026 10:45:00 +0100
+
 havora-archive (0.5.0) unstable; urgency=medium
 
   * Neu: havora-archive stats [--json]: Kennzahlen der Statusseite von
