@@ -9,17 +9,20 @@ Aufruf: archive-e2e.py <schritt> [argumente], Schritte siehe main().
 MAIL_ADDR: Adresse des Servers für SMTP (192.0.2.1 aus dem Namespace
 extern, 127.0.0.1 vom Server).
 """
+import grp
 import hashlib
 import http.client
 import importlib.machinery
 import importlib.util
 import json
 import os
+import pwd
 import re
 import secrets
 import smtplib
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import time
@@ -30,7 +33,23 @@ from pathlib import Path
 STATE = Path("/root/archive-e2e.json")
 ROOT_PEM = "/root/e2e-acme-root.pem"
 ADDR = os.environ.get("MAIL_ADDR", "127.0.0.1")
-ARCHIVE = ("127.0.0.1", 18090)
+# WebUI nur über den Unix-Socket für Caddy (ab 0.6.0, ADR 0037); root kommt
+# durch das Verzeichnis (0750 hv-archive:hv-proxy)
+ARCHIVE_DIR = "/run/havora-proxy/archive"
+ARCHIVE_SOCK = f"{ARCHIVE_DIR}/piler.sock"
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    """HTTP über den Unix-Socket des WebUI (direkt an nginx, an Caddy vorbei)."""
+
+    def __init__(self, path=ARCHIVE_SOCK, timeout=60):
+        super().__init__("archive", timeout=timeout)
+        self.path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.path)
 
 
 def load(name, path):
@@ -385,7 +404,7 @@ def step_unchanged(kind="intern"):
 # --- WebUI ------------------------------------------------------------------
 
 class Web:
-    """WebUI über Caddy (https://archive.<domain>, Authelia) bzw. direkt 127.0.0.1:18090 mit Remote-User."""
+    """WebUI über Caddy (https://archive.<domain>, Authelia) bzw. direkt über den Unix-Socket mit Remote-User."""
 
     def __init__(self, user, direct=False):
         self.direct, self.user = direct, user
@@ -396,7 +415,7 @@ class Web:
 
     def connect(self):
         if self.direct:
-            return http.client.HTTPConnection(*ARCHIVE, timeout=60)
+            return UnixHTTPConnection(timeout=60)
         ctx = ssl.create_default_context(cafile=ROOT_PEM)
         conn = http.client.HTTPConnection("127.0.0.1", 443, timeout=60)
         conn.sock = ctx.wrap_socket(socket.create_connection(("127.0.0.1", 443), timeout=60),
@@ -493,7 +512,7 @@ def step_headers(user, kind, expect, mode="caddy"):
 
 
 def step_local_login_denied():
-    s = http.client.HTTPConnection(*ARCHIVE, timeout=30)
+    s = UnixHTTPConnection(timeout=30)
     for path in ("/login.php", "/index.php?route=login/login"):
         s.request("POST", path, body="username=admin&password=pilerrocks",
                   headers={"Host": archive_host(), "Content-Type": "application/x-www-form-urlencoded"})
@@ -508,15 +527,30 @@ def step_local_login_denied():
 
 
 def step_ports():
-    """127.0.0.1:18090 (WebUI) und :7358 (Milter) nur für hv-proxy bzw. hv-mail (und root)."""
+    """WebUI nur über den Unix-Socket für hv-proxy, Milter 127.0.0.1:7358 nur für hv-mail (und root)."""
     probe = "import socket,sys; socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=5)"
-    for port, allowed in ((18090, "hv-proxy"), (7358, "hv-mail")):
+    for port, allowed in ((7358, "hv-mail"),):
         for user, ok in (("nobody", False), (allowed, True), ("hv-archive", False)):
             done = subprocess.run(["runuser", "-u", user, "--", "python3", "-c", probe, str(port)],
                                   capture_output=True, text=True, cwd="/")
             if (done.returncode == 0) != ok:
                 fail(f"{user} → 127.0.0.1:{port}: {'verbunden' if done.returncode == 0 else 'abgewiesen'}")
         print(f"OK 127.0.0.1:{port}: {allowed} ja, nobody und hv-archive abgewiesen")
+    st = os.stat(ARCHIVE_DIR)
+    owner = (pwd.getpwuid(st.st_uid).pw_name, grp.getgrgid(st.st_gid).gr_name, oct(st.st_mode & 0o7777))
+    if owner != ("hv-archive", "hv-proxy", "0o750") or not stat.S_ISSOCK(os.stat(ARCHIVE_SOCK).st_mode):
+        fail(f"{ARCHIVE_DIR}: {owner}, erwartet hv-archive hv-proxy 0750 mit Socket piler.sock")
+    probe = "import socket,sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])"
+    for user, ok in (("nobody", False), ("hv-mail", False), ("hv-dms", False), ("hv-proxy", True)):
+        try:
+            pwd.getpwnam(user)
+        except KeyError:
+            continue
+        done = subprocess.run(["runuser", "-u", user, "--", "python3", "-c", probe, ARCHIVE_SOCK],
+                              capture_output=True, text=True, cwd="/")
+        if (done.returncode == 0) != ok:
+            fail(f"{user} → {ARCHIVE_SOCK}: {'verbunden' if done.returncode == 0 else 'abgewiesen'}")
+    print(f"OK WebUI nur über {ARCHIVE_SOCK} (0750 hv-archive:hv-proxy): hv-proxy ja, nobody und hv-mail nein")
 
 
 def step_forged_remote_user():

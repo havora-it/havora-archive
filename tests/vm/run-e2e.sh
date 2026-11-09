@@ -131,7 +131,7 @@ check "Archiv: Pod mit piler, Manticore, Journal-Brücke healthy" healthy_wait a
 check "MariaDB (havora-mariadb) healthy" healthy_wait mariadb "-"
 check "Mail healthy" healthy mail "stalwart bulwark sso clamav"
 check "Datasets (index 16K, export 1M ohne Snapshots, kein archive/db), Konfiguration 0600, Quadlets ohne Secrets" sut "zfs get -H -o value recordsize rpool/hv/archive/index | grep -qx 16K && zfs get -H -o value recordsize rpool/hv/archive/export | grep -qx 1M && zfs get -H -o value com.sun:auto-snapshot rpool/hv/archive/export | grep -qx false && ! zfs list rpool/hv/archive/db >/dev/null 2>&1 && test \"\$(stat -c '%a %U' /srv/hv/archive/conf/piler.conf)\" = '600 hv-archive' && test \"\$(stat -c '%a %U' /srv/hv/archive/schema/schema.env)\" = '600 hv-archive' && ! test -e /etc/havora/archive-db.env && ! grep -rqF \"\$(sed -n 's/^MYSQL_PASSWORD=//p' /srv/hv/archive/schema/schema.env)\" /etc/containers/systemd/ /srv/hv/archive/conf /srv/hv/archive/etc"
-check "Ports: 18090 und 7358 nur 127.0.0.1, piler-smtp nicht auf dem Host" sut "ss -Htln | awk '{print \$4}' >/tmp/ports.txt; test \"\$(grep -E ':(18090|7358)\$' /tmp/ports.txt | sort -u | tr '\\n' ' ')\" = '127.0.0.1:18090 127.0.0.1:7358 ' && ! grep -qE ':(25|12525)\$' /tmp/ports.txt"
+check "Ports: 7358 nur 127.0.0.1, kein 18090 (WebUI nur Unix-Socket), piler-smtp nicht auf dem Host" sut "ss -Htln | awk '{print \$4}' >/tmp/ports.txt; test \"\$(grep -E ':(18090|7358)\$' /tmp/ports.txt | sort -u | tr '\\n' ' ')\" = '127.0.0.1:7358 ' && ! grep -qE ':(25|12525)\$' /tmp/ports.txt"
 check "Schema-Container: Schema und Trigger vor piler (Eigentümer), piler mit Laufzeitkonto" sut "test \"\$(systemctl --user -M hv-archive@ show -P Result havora-archive-schema.service)\" = success && test \"\$(systemctl --user -M hv-archive@ show -P ExecMainStartTimestampMonotonic havora-archive-schema.service)\" != 0 && grep -qx 'mysqluser=piler_runtime' /srv/hv/archive/conf/piler.conf"
 check "setup: CA des DC, AD-Gruppen (gekennzeichnet), Trigger, lokale Konten gesperrt" sut "havora-archive setup --strict --timeout 1200 && havora-archive info | tee /dev/stderr | python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d[\"triggers\"]) == 5 and d[\"local_accounts_open\"] == 0 and not d[\"purge_enabled\"]' && samba-tool group show havora-archive-auditors --attributes=adminDescription | grep -qx 'adminDescription: havora-archive' && test -s /srv/hv/archive/tls/dc-ca.pem"
 check "Stalwart: Journal-Milter 127.0.0.1:7358 eingetragen" sut "/usr/share/havora/modules/mail/bin/stalwart-config --env-file /srv/hv/mail/stalwart.env get MtaMilter | tee /dev/stderr | grep -q '\"port\": 7358'"
@@ -166,7 +166,7 @@ check "Nutzer: Mail ohne Envelope und Bcc" ae headers e2e-bert bcc no-envelope
 check "Nutzer: fremde Mail per ID verweigert" ae headers e2e-bert aussen denied
 check "Keine lokale Anmeldung (admin/pilerrocks)" ae local-login
 check "Gefälschter Remote-User über Caddy wirkungslos" ae forged-remote-user
-check "127.0.0.1:18090/7358 nur für hv-proxy bzw. hv-mail (nftables)" ae ports
+check "WebUI-Socket nur für hv-proxy, 127.0.0.1:7358 nur für hv-mail (nftables)" ae ports
 
 echo "== Unveränderbarkeit und Aufbewahrung"
 check "Löschen vor Ablauf: piler, Frist verkürzen, pilerpurge" ae delete-denied
