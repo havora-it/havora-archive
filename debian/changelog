@@ -1,3 +1,28 @@
+havora-archive (0.6.0) unstable; urgency=medium
+
+  * WebUI nur noch über einen Unix-Socket (ADR 0037, Entscheidung Thorsten
+    2026-11-07: Unix-Socket vor localhost-TCP): nginx im Container
+    havora-archive-piler lauscht auf /run/havora-proxy/archive/piler.sock
+    statt auf 80 im Pod, der Pod veröffentlicht 127.0.0.1:18090 nicht mehr.
+    Das Verzeichnis (0750 hv-archive:hv-proxy) legt systemd-tmpfiles an
+    (havora-archive.conf), beim ersten apply havora-archive-rundir.service
+    (module.yaml: enable). Nur Caddy und root erreichen nginx, das
+    Remote-User glaubt; vorher schützte das nur die nftables-Regel nach
+    UID, und jeder andere Container des Pods kam über 80 an Caddy vorbei.
+  * Caddy (proxy.caddy.j2) über unix//run/havora-proxy/archive/piler.sock;
+    braucht havora-proxy >= 0.20.0 (Caddy hängt /run/havora-proxy ein).
+  * Regel für 18090 in 50-archive.nft entfernt (kein Port mehr; eine Regel
+    für einen Port ohne Dienst schützte nichts und träfe einen späteren
+    fremden Dienst auf 18090). Die Regel für den Milter 7358 bleibt.
+  * Healthcheck von piler fragt /ok.txt über den Socket ab; piler-start
+    entfernt einen übrig gebliebenen Socket vor dem Start von nginx (nach
+    einem harten Ende sonst „Address already in use“, lokal geprüft).
+  * E2E: Direktzugriff mit Remote-User (e2e-carl, lokale Anmeldung) über
+    den Socket; Prüfung ports: kein 18090, Verzeichnis 0750
+    hv-archive:hv-proxy, nobody und hv-mail abgewiesen, hv-proxy verbindet.
+
+ -- Thorsten Spille <thorsten.spille@gmail.com>  Mon, 09 Nov 2026 20:30:00 +0100
+
 havora-archive (0.5.2) unstable; urgency=medium
 
   * havora status schneller (Statusprüfung bin/status, auf der Test-VM
