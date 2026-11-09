@@ -48,7 +48,11 @@ test -x $m/bin/status && test -x $m/bin/retention && test -x $m/bin/purge && tes
 test -x /usr/sbin/havora-archive
 u=/usr/lib/systemd/system
 systemd-analyze verify $u/havora-archive-setup.service $u/havora-archive-setup.timer \
-	$u/havora-archive-setup-refresh.service $u/havora-archive-verify.service $u/havora-archive-verify.timer
+	$u/havora-archive-setup-refresh.service $u/havora-archive-verify.service $u/havora-archive-verify.timer \
+	$u/havora-archive-rundir.service
+# Verzeichnis des WebUI-Sockets (ab 0.6.0): tmpfiles-Zeile ohne Syntaxfehler
+test -f /usr/lib/tmpfiles.d/havora-archive.conf
+grep -qx 'd /run/havora-proxy/archive 0750 hv-archive hv-proxy -' /usr/lib/tmpfiles.d/havora-archive.conf
 # havora.safefs aus dem Klon von freehold-core (havora-core ist hier ein Platzhalter)
 HAVORA_CORE_LIB="$HAVORA_CORE_SRC" havora-archive --help >/dev/null
 echo "Installationstest OK"

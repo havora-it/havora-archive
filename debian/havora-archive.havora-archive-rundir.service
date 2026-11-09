@@ -1,0 +1,15 @@
+[Unit]
+Description=Havora Workspace: Verzeichnis für den Socket des Mailarchivs (WebUI) anlegen
+Documentation=man:havora-archive(8)
+# Beim Booten legt systemd-tmpfiles-setup das Verzeichnis an; diese Unit
+# braucht havora apply beim ersten Einrichten (hv-archive gibt es erst
+# dann).
+After=systemd-tmpfiles-setup.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/systemd-tmpfiles --create havora-archive.conf
+
+[Install]
+WantedBy=multi-user.target

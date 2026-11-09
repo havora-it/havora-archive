@@ -84,6 +84,9 @@ mysql --defaults-file=/etc/piler/.my.cnf -N -B "$MYSQL_DATABASE" -e 'SHOW TABLES
 }
 
 rm -f /var/piler/run/*pid
+# Socket des WebUI aus einem hart beendeten Lauf: nginx bände sonst nicht
+# (Address already in use)
+rm -f /run/havora-archive-web/piler.sock
 rsyslogd -n &
 service cron start >/dev/null
 service php8.5-fpm start >/dev/null

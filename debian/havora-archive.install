@@ -1,2 +1,3 @@
 module/* usr/share/havora/modules/archive
 sbin/havora-archive usr/sbin
+share/tmpfiles/havora-archive.conf usr/lib/tmpfiles.d

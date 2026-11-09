@@ -1,11 +1,12 @@
 {%- set realm = config.identity.realm | lower -%}
 # Gemeinsames Netz von havora-archive: mailpiler, Journal-Brücke und Manticore
 # teilen einen Netz-Namespace und sprechen über 127.0.0.1 miteinander.
-# Auf dem Host nur 127.0.0.1: WebUI 18090 für havora-proxy; piler-smtp
-# bleibt im Pod. Den Milter 7358 der Journal-Brücke hält systemd
-# (havora-archive-journal.socket, Socket-Aktivierung), nicht der Pod. Die
-# Host-Firewall lässt Verbindungen nur von hv-proxy bzw. hv-mail (und root)
-# zu (50-archive.nft).
+# Kein Port auf dem Host: Das WebUI lauscht nur auf dem Unix-Socket
+# /run/havora-proxy/archive/piler.sock für havora-proxy (ab 0.6.0, ADR 0037,
+# Volume im Container havora-archive-piler); piler-smtp bleibt im Pod. Den
+# Milter 7358 der Journal-Brücke hält systemd (havora-archive-journal.socket,
+# Socket-Aktivierung), nicht der Pod; die Host-Firewall lässt Verbindungen
+# nur von hv-mail (und root) zu (50-archive.nft).
 [Unit]
 Description=Havora: Netz von havora-archive (Mailarchiv)
 
@@ -17,4 +18,3 @@ PodName=havora-archive
 Network=pasta:--map-host-loopback,169.254.1.3
 AddHost=dc.{{ realm }}:169.254.1.3
 PodmanArgs=--share=net
-PublishPort=127.0.0.1:18090:80/tcp

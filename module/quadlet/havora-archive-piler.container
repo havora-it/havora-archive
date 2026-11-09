@@ -2,7 +2,8 @@
 # havora-archive: piler-smtp nimmt die Journal-Kopien an (25 im Pod, auf
 # dem Host 127.0.0.1:12525), piler speichert sie verschlüsselt und
 # komprimiert mit SHA-256 im Store (Dataset archive/store), nginx und
-# php-fpm liefern das WebUI (80 im Pod, 127.0.0.1:18090). Start mit
+# php-fpm liefern das WebUI (nur Unix-Socket /run/havora-proxy/archive/
+# piler.sock für havora-proxy, ab 0.6.0). Start mit
 # container/piler-start aus dem Modul statt /start.sh des Images.
 [Unit]
 Description=Havora: Mailarchiv (mailpiler)
@@ -32,6 +33,11 @@ Volume=%h/error:/var/piler/error
 Volume=%h/stat:/var/piler/stat
 Volume=%h/export/data:/var/piler/export
 Volume=/usr/share/havora/modules/archive/container:/havora/bin:ro
+# Unix-Socket des WebUI für Caddy (ab 0.6.0, ADR 0037, statt eines Ports
+# auf 127.0.0.1): Verzeichnis /run/havora-proxy/archive (0750
+# hv-archive:hv-proxy, systemd-tmpfiles, havora-archive-rundir.service);
+# fehlt es, scheitert der Start sichtbar
+Volume=/run/havora-proxy/archive:/run/havora-archive-web
 Entrypoint=/havora/bin/piler-start
 EnvironmentFile=%h/conf/piler.env
 Environment=TZ={{ config.customer.timezone }}
@@ -45,7 +51,7 @@ AddCapability=CHOWN DAC_OVERRIDE FOWNER SETUID SETGID KILL NET_BIND_SERVICE
 RunInit=true
 LogDriver=journald
 LogOpt=tag=piler
-HealthCmd=sh -c 'pgrep -x piler >/dev/null && pgrep -x piler-smtp >/dev/null && curl -fsS -o /dev/null http://127.0.0.1/ok.txt && curl -fsS -o /dev/null smtp://127.0.0.1/'
+HealthCmd=sh -c 'pgrep -x piler >/dev/null && pgrep -x piler-smtp >/dev/null && curl -fsS -o /dev/null --unix-socket /run/havora-archive-web/piler.sock http://archive/ok.txt && curl -fsS -o /dev/null smtp://127.0.0.1/'
 HealthInterval=30s
 HealthTimeout=10s
 HealthStartPeriod=180s
