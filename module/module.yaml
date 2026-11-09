@@ -3,7 +3,8 @@
 # Konformitätszusage). Rootless beim Dienstnutzer hv-archive, alle
 # Container im Pod havora-archive:
 # - havora-archive-piler: piler-smtp (nur im Pod), piler (Store
-#   verschlüsselt, SHA-256 je Mail), WebUI (127.0.0.1:18090)
+#   verschlüsselt, SHA-256 je Mail), WebUI (Unix-Socket
+#   /run/havora-proxy/archive/piler.sock nur für Caddy, ab 0.6.0)
 # - havora-archive-index: Manticore (Volltextsuche)
 # - havora-archive-journal: Milter für Stalwart (127.0.0.1:7358): jede
 #   angenommene Mail mit Envelope (auch Bcc) ins Archiv, sonst Spool;
@@ -174,7 +175,7 @@ files:
     dest: /etc/havora/proxy.d/archive.caddy
     check: [/usr/sbin/havora-proxy, check]
     reload: [havora-proxy-reload.service]
-  # Ports des Pods auf 127.0.0.1 nur für die vorgesehenen Dienstnutzer
+  # Milter 7358 auf 127.0.0.1 nur für hv-mail (und root)
   - template: archive.nft.j2
     dest: /etc/havora/firewall.d/50-archive.nft
     check: [nft, -c, -f, /usr/share/havora-firewall/host.nft]
@@ -192,6 +193,10 @@ quadlets:
 sockets:
   - file: havora-archive-journal.socket
 enable:
+  # Verzeichnis des Sockets des WebUI für Caddy (/run/havora-proxy/archive,
+  # ab 0.6.0): beim Booten legt es systemd-tmpfiles an, beim ersten apply
+  # diese Unit (hv-archive und hv-proxy gibt es erst dann)
+  - havora-archive-rundir.service
   # CA des DC, AD-Gruppen, lokale Konten des WebUI sperren; beim ersten apply laufen die Container noch nicht: dann
   # „ausstehend“ (Status), der Timer zieht alle 10 Minuten nach
   - havora-archive-setup.service

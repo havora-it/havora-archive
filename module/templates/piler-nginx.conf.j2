@@ -1,11 +1,13 @@
 # Von havora verwaltet (Modul archive) – nicht von Hand ändern.
-# WebUI von mailpiler im Pod havora-archive, auf dem Host nur
-# 127.0.0.1:18090 für havora-proxy (Caddy mit Anmeldung über Authelia).
-# Remote-User setzt Caddy aus der Antwort von Authelia (forward_auth);
-# Verbindungen zu 18090 erlaubt die Host-Firewall nur hv-proxy und root
-# (50-archive.nft). Lokale Anmeldung (login.php) ist abgeschaltet.
+# WebUI von mailpiler im Pod havora-archive, nur auf dem Unix-Socket
+# /run/havora-proxy/archive/piler.sock des Hosts (ab 0.6.0, ADR 0037) für
+# havora-proxy (Caddy mit Anmeldung über Authelia). Remote-User setzt Caddy
+# aus der Antwort von Authelia (forward_auth); durch das Verzeichnis (0750
+# hv-archive:hv-proxy) kommen nur Caddy und root, kein anderer lokaler
+# Prozess und kein anderer Container des Pods. Lokale Anmeldung (login.php)
+# ist abgeschaltet.
 server {
-        listen 80 default_server;
+        listen unix:/run/havora-archive-web/piler.sock default_server;
         server_name {{ hostname('archive') }};
         root /var/piler/www;
         server_tokens off;

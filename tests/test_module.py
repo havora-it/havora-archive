@@ -121,8 +121,8 @@ def test_module_contract():
                                                      "havora-archive-piler.container",
                                                      "havora-archive-journal.container"]
     assert {p.name for p in (MODULE / "quadlet").iterdir()} == {"havora-archive.pod", ONESHOT, *CONTAINERS}
-    assert META["enable"] == ["havora-archive-setup.service", "havora-archive-setup.timer",
-                              "havora-archive-verify.timer"]
+    assert META["enable"] == ["havora-archive-rundir.service", "havora-archive-setup.service",
+                              "havora-archive-setup.timer", "havora-archive-verify.timer"]
     assert META["status_checks"] == [{"run": "bin/status"}]
 
 
@@ -187,8 +187,9 @@ def test_quadlet_rules():
         assert "PublishPort" not in text, "Ports nur am Pod"
     pod = render("havora-archive.pod", quadlet=True)
     ports = re.findall(r"^PublishPort=(.*)$", pod, re.MULTILINE)
-    # Milter 7358 nicht am Pod: das Socket hält systemd (Socket-Aktivierung)
-    assert ports == ["127.0.0.1:18090:80/tcp"]
+    # Milter 7358 nicht am Pod: das Socket hält systemd (Socket-Aktivierung);
+    # WebUI nur über den Unix-Socket (ab 0.6.0, ADR 0037)
+    assert ports == []
     assert "AddHost=dc.ad.muster.de:169.254.1.3" in pod
     assert ini(render("havora-archive-journal.container", quadlet=True))["Container"]["ReadOnly"] == "true"
 
@@ -239,13 +240,15 @@ def test_nginx_remote_user_and_no_local_login():
     assert 'location = /login.php { return 403' in conf
     assert 'if ($arg_route = "login/login") { return 403' in conf
     assert "rewrite /login.php" not in conf and "rewrite /google.php" not in conf
-    assert "listen 80 default_server;" in conf
+    assert re.findall(r"^\s*listen\s+(.*);", conf, re.MULTILINE) == [
+        "unix:/run/havora-archive-web/piler.sock default_server"]
 
 
 def test_proxy_route_with_authelia():
-    assert "import havora-route-auth archive.muster.de public 127.0.0.1:18090" in render("proxy.caddy.j2")
-    assert "havora-route-auth archive.muster.de internal 127.0.0.1:18090" in render("proxy.caddy.j2",
-                                                                                     configured(public=False))
+    sock = "unix//run/havora-proxy/archive/piler.sock"
+    assert f"import havora-route-auth archive.muster.de public {sock}\n" in render("proxy.caddy.j2")
+    assert f"havora-route-auth archive.muster.de internal {sock}\n" in render("proxy.caddy.j2",
+                                                                              configured(public=False))
     config = copy.deepcopy(CONFIG)
     config["domain"]["hostnames"] = {"archive": "archiv"}
     assert "archiv.muster.de" in render("proxy.caddy.j2", config)
@@ -253,13 +256,14 @@ def test_proxy_route_with_authelia():
 
 def test_firewall_restricts_local_ports():
     nft = render("archive.nft.j2")
-    assert 'tcp dport 18090 ct state new meta skuid != { "hv-proxy", "root" }' in nft
+    # WebUI nur noch über den Unix-Socket (ab 0.6.0): keine Regel für 18090
+    assert "18090" not in nft
     assert 'tcp dport 7358 ct state new meta skuid != { "hv-mail", "root" }' in nft
     without = copy.deepcopy(CONFIG)
     del without["mail"]
     assert 'tcp dport 7358 ct state new meta skuid != "root"' in render("archive.nft.j2", without)
     rules = [l for l in nft.splitlines() if l.startswith("add rule")]
-    assert len(rules) == 2 and all(r.startswith('add rule inet host output oifname "lo"') for r in rules)
+    assert len(rules) == 1 and all(r.startswith('add rule inet host output oifname "lo"') for r in rules)
 
 
 def test_env_files_format():
@@ -357,3 +361,32 @@ def test_journal_socket_activation():
     # Firewall nach UID bleibt: nur hv-mail und root an 7358
     nft = (MODULE / "templates" / "archive.nft.j2").read_text()
     assert 'tcp dport 7358 ct state new meta skuid != { "hv-mail", "root" }' in nft
+
+
+def test_webui_unix_socket():
+    """WebUI nur über /run/havora-proxy/archive/piler.sock (ab 0.6.0, ADR 0037).
+
+    Verzeichnis 0750 hv-archive:hv-proxy: nur Caddy (und root) erreichen
+    nginx, das Remote-User glaubt; kein TCP-Port mehr auf dem Host."""
+    tmpfiles = (ROOT / "share" / "tmpfiles" / "havora-archive.conf").read_text()
+    lines = [l for l in tmpfiles.splitlines() if l and not l.startswith("#")]
+    assert lines == ["d /run/havora-proxy/archive 0750 hv-archive hv-proxy -"]
+    assert "share/tmpfiles/havora-archive.conf usr/lib/tmpfiles.d" in (ROOT / "debian" / "havora-archive.install").read_text()
+    rundir = ini((ROOT / "debian" / "havora-archive.havora-archive-rundir.service").read_text())
+    assert rundir["Service"]["Type"] == "oneshot" and rundir["Service"]["RemainAfterExit"] == "yes"
+    assert rundir["Service"]["ExecStart"] == "/usr/bin/systemd-tmpfiles --create havora-archive.conf"
+    assert "--name=havora-archive-rundir --no-enable" in (ROOT / "debian" / "rules").read_text()
+    piler = render("havora-archive-piler.container", quadlet=True)
+    assert "/run/havora-proxy/archive:/run/havora-archive-web" in re.findall(r"^Volume=(.*)$", piler, re.MULTILINE)
+    health = ini(piler)["Container"]["HealthCmd"]
+    assert "curl -fsS -o /dev/null --unix-socket /run/havora-archive-web/piler.sock http://archive/ok.txt" in health
+    assert "http://127.0.0.1/" not in health
+    # Ein übrig gebliebener Socket (Container hart beendet) ließe nginx
+    # nicht starten (bind: Address already in use)
+    start = (MODULE / "container" / "piler-start").read_text()
+    assert start.index("rm -f /run/havora-archive-web/piler.sock") < start.index("service nginx start")
+    # Caddy hängt /run/havora-proxy ab havora-proxy 0.20.0 ein
+    assert "havora-proxy (>= 0.20.0)" in (ROOT / "debian" / "control").read_text()
+    for text in (render("havora-archive.pod", quadlet=True), piler, render("piler-nginx.conf.j2"),
+                 render("proxy.caddy.j2"), render("archive.nft.j2")):
+        assert "18090" not in text

@@ -1,10 +1,9 @@
 # Von havora verwaltet (Modul archive) – nicht von Hand ändern.
-# Ports des Pods havora-archive auf 127.0.0.1: nur der vorgesehene
-# Dienstnutzer (und root) darf sich verbinden. Das WebUI vertraut
-# Remote-User von havora-proxy; ohne diese Regel könnte sich jeder lokale
-# Prozess als beliebiger Nutzer ausgeben. Der Milter nähme von jedem
-# Prozess Mails ins Archiv an.
-add rule inet host output oifname "lo" tcp dport 18090 ct state new meta skuid != { "hv-proxy", "root" } counter reject with tcp reset
+# Ports von havora-archive auf 127.0.0.1: nur der vorgesehene Dienstnutzer
+# (und root) darf sich verbinden. Der Milter nähme sonst von jedem Prozess
+# Mails ins Archiv an. Das WebUI (vertraut Remote-User) hat ab 0.6.0 keinen
+# Port mehr, nur den Unix-Socket /run/havora-proxy/archive/piler.sock;
+# den Zugriff regelt das Verzeichnis (ADR 0037).
 {% if config.mail is defined %}
 add rule inet host output oifname "lo" tcp dport 7358 ct state new meta skuid != { "hv-mail", "root" } counter reject with tcp reset
 {% else %}
