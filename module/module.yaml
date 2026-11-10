@@ -56,9 +56,23 @@ hooks:
   # purge: AD-Gruppen der Rollen und Zustand unter /var/lib/havora-archive
   # entfernen, Hinweis auf piler.key (mit dem Dataset weg)
   purge: bin/purge
-# archive.<domain>; übersteuerbar mit domain.hostnames.archive (z. B.
-# archiv, als Vorgabe des Einrichtungsassistenten)
-hostnames: [archive]
+# Erreichbarkeit (ADR 0042, havora-core >= 0.120.0): archive.<domain>,
+# übersteuerbar mit domain.hostnames.archive (z. B. archiv, als Vorgabe des
+# Einrichtungsassistenten). Standard intern; ersetzt archive.public
+# (Migrationsschritt archive-public-exposure).
+exposure:
+  - id: web
+    class: optional
+    default: internal
+    hostnames: [archive]
+    needs: [identity.sso]
+    label: {de: Mailarchiv (mailpiler), en: Mail archive (mailpiler)}
+    reason:
+      de: Zugriff ohne VPN, z. B. für eine externe Betriebsprüfung
+      en: Access without VPN, e.g. for an external tax audit
+    if_internal:
+      de: Archiv nur im Büro bzw. über VPN; externe Prüfer brauchen einen VPN-Zugang.
+      en: Archive only in the office or via VPN; external auditors need VPN access.
 secrets:
   # Token der Journal-Brücke an piler (security_header): beide Container
   # lesen es beim Start, neuer Wert = Neustart beider. Der Schlüssel der
@@ -83,11 +97,6 @@ notices:
       außer bei Legal Hold. Die Frist kann sich verlängern, solange die
       Festsetzungsfrist der Steuern nicht abgelaufen ist (§ 147 Abs. 3 AO,
       Ablaufhemmung); das prüft havora nicht
-  - when: "not config.archive.public"
-    level: info
-    path: archive/public
-    message: >-
-      Mailarchiv nur über WireGuard bzw. interne Netze erreichbar
   # Monatliche Snapshots (havora snapshot auto) des Archivs: lokal und auf
   # dem Replikationsziel mindestens 12 (Entscheidung Thorsten 2026-11-05,
   # F5), damit eine Manipulation bis zur nächsten Prüfung zurückholbar ist
