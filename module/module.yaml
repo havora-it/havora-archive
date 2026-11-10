@@ -58,18 +58,18 @@ hooks:
   purge: bin/purge
 # Erreichbarkeit (ADR 0042, havora-core >= 0.120.0): archive.<domain>,
 # übersteuerbar mit domain.hostnames.archive (z. B. archiv, als Vorgabe des
-# Einrichtungsassistenten). Standard intern; ersetzt archive.public
-# (Migrationsschritt archive-public-exposure).
+# Einrichtungsassistenten). Immer nur intern (Entscheidung Thorsten
+# 2026-11-10, ab 0.8.0): kein Schalter, weder archive.public noch
+# access.exposure archive.web (Migrationsschritte entfernen beide).
 exposure:
   - id: web
-    class: optional
-    default: internal
+    class: internal
     hostnames: [archive]
-    needs: [identity.sso]
     label: {de: Mailarchiv (mailpiler), en: Mail archive (mailpiler)}
     reason:
-      de: Zugriff ohne VPN, z. B. für eine externe Betriebsprüfung
-      en: Access without VPN, e.g. for an external tax audit
+      de: Archivierte Mails nur im Büro bzw. über VPN; externe Prüfer bekommen einen VPN-Zugang.
+      en: Archived mail only in the office or via VPN; external auditors get VPN access.
+    # Hinweis an der Kachel (Portal, Hilfe)
     if_internal:
       de: Archiv nur im Büro bzw. über VPN; externe Prüfer brauchen einen VPN-Zugang.
       en: Archive only in the office or via VPN; external auditors need VPN access.
