@@ -1,0 +1,10 @@
+# Altbestand: havora-archive bis 0.6.0 mit archive.public: true (Beispiel im
+# README). Ab 0.7.0 ungültig; Migration archive-public-exposure setzt
+# access.exposure archive.web: public.
+schema_version: 1
+access:
+  wireguard:
+    address: 10.77.0.1/24
+archive:
+  retention_years: 10
+  public: true   # öffentlich wie der Webmailer

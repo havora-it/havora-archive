@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MODULE = ROOT / "module"
 META = yaml.safe_load((MODULE / "module.yaml").read_text())
 SCHEMA = json.loads((MODULE / "schema.json").read_text())
-ARCHIVE_DEFAULTS = {"retention_years": 10, "purge_expired": False, "system_mail": False, "public": True,
+ARCHIVE_DEFAULTS = {"retention_years": 10, "purge_expired": False, "system_mail": False,
                     "auditor_group": "havora-archive-auditors", "admin_group": "havora-archive-admins",
                     "max_message_size_mb": 100, "monitoring": {"max_quiet_hours": 72}, "log_level": "info"}
 CONFIG = {
@@ -60,8 +60,16 @@ def env(directory, config):
 
     e.globals.update(config=config, module=META, home="/srv/hv/archive", hostname=hostname,
                      secret=lambda name: f"geheim-{name}", ldap_account=ldap_account,
-                     database=database)
+                     database=database, visibility=fake_visibility(config))
     return e
+
+
+def fake_visibility(config):
+    """Nachbau von visibility() (havora-core >= 0.109.0): archive.web, Standard intern."""
+    def visibility(label):
+        assert label == "archive", label
+        return ((config.get("access") or {}).get("exposure") or {}).get("archive.web", "internal")
+    return visibility
 
 
 def render(name, config=None, quadlet=False):
@@ -106,7 +114,14 @@ def test_module_contract():
     assert META["hooks"] == {"purge": "bin/purge"}
     for program in ("bin/retention", "bin/purge", "bin/status"):
         assert (MODULE / program).stat().st_mode & 0o111, program
-    assert META["hostnames"] == ["archive"]
+    # Namen nur unter exposure (ADR 0042); archive.public entfällt
+    assert "hostnames" not in META and "internal_hostnames" not in META
+    assert [(e["id"], e["class"], e["hostnames"]) for e in META["exposure"]] == [("web", "optional", ["archive"])]
+    (web,) = META["exposure"]
+    assert web.get("default", "internal") == "internal" and web["needs"] == ["identity.sso"]
+    for key in ("label", "reason", "if_internal"):
+        assert web[key]["de"] and web[key]["en"]
+    assert "public" not in SCHEMA["properties"]["archive"]["properties"]
     assert META["ldap_accounts"] == [{"name": "archive"}]
     datasets = {d["name"]: d.get("properties", {}) for d in META["datasets"]}
     assert datasets == {"archive": {}, "archive/store": {}, "archive/index": {"recordsize": "16K"},
@@ -127,7 +142,7 @@ def test_module_contract():
 
 
 def test_module_yaml_fields():
-    allowed = {"name", "package", "tier", "user", "subids", "datasets", "requires", "publish", "hostnames",
+    allowed = {"name", "package", "tier", "user", "subids", "datasets", "requires", "publish", "hostnames", "exposure",
                "ldap_accounts", "secrets", "healthchecks", "notices", "files", "quadlets", "enable",
                "status_checks", "sockets", "databases", "retention", "hooks", "portal"}
     assert set(META) <= allowed
@@ -246,9 +261,11 @@ def test_nginx_remote_user_and_no_local_login():
 
 def test_proxy_route_with_authelia():
     sock = "unix//run/havora-proxy/archive/piler.sock"
-    assert f"import havora-route-auth archive.muster.de public {sock}\n" in render("proxy.caddy.j2")
-    assert f"havora-route-auth archive.muster.de internal {sock}\n" in render("proxy.caddy.j2",
-                                                                              configured(public=False))
+    # Standard intern, öffentlich mit access.exposure archive.web: public (ADR 0042)
+    assert f"import havora-route-auth archive.muster.de internal {sock}\n" in render("proxy.caddy.j2")
+    config = copy.deepcopy(CONFIG)
+    config["access"]["exposure"] = {"archive.web": "public"}
+    assert f"import havora-route-auth archive.muster.de public {sock}\n" in render("proxy.caddy.j2", config)
     config = copy.deepcopy(CONFIG)
     config["domain"]["hostnames"] = {"archive": "archiv"}
     assert "archiv.muster.de" in render("proxy.caddy.j2", config)
@@ -289,7 +306,7 @@ def test_notices():
     assert not condition(notices["archive"]["when"], CONFIG)
     assert condition(notices["archive/purge_expired"]["when"], configured(purge_expired=True))
     assert not condition(notices["archive/purge_expired"]["when"], CONFIG)
-    assert condition(notices["archive/public"]["when"], configured(public=False))
+    assert "archive/public" not in notices
     # F5: mindestens 12 monatliche Snapshots für archive bzw. archive/store
     snap = notices["storage/snapshots"]["when"]
     assert not condition(snap, CONFIG)
@@ -390,3 +407,8 @@ def test_webui_unix_socket():
     for text in (render("havora-archive.pod", quadlet=True), piler, render("piler-nginx.conf.j2"),
                  render("proxy.caddy.j2"), render("archive.nft.j2")):
         assert "18090" not in text
+
+
+def test_module_lint_with_core():
+    modules = pytest.importorskip("havora.modules")
+    assert modules.lint_module(MODULE) == []

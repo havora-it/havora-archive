@@ -23,11 +23,6 @@
           "default": false,
           "description": "true: auch Mails der Havora-Dienste archivieren (Konten havora-smtp-<modul> in Stalwart, z. B. Codes und Links von Authelia, Benachrichtigungen). Standard false: Diese Systemmails sind keine Geschäftsbriefe und enthalten Zugangsdaten."
         },
-        "public": {
-          "type": "boolean",
-          "default": true,
-          "description": "true: archive.<domain> öffentlich, nur mit Anmeldung über Authelia (2FA), wie der Webmailer. false: nur über WireGuard und access.internal_networks."
-        },
         "auditor_group": {
           "type": "string",
           "pattern": "^[A-Za-z0-9][A-Za-z0-9 ._-]{0,62}$",

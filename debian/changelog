@@ -1,3 +1,20 @@
+havora-archive (0.7.0) unstable; urgency=medium
+
+  * Erreichbarkeit nach ADR 0042: exposure archive.web (archive.<domain>)
+    statt hostnames, Klasse optional, Standard intern, needs
+    identity.sso. Öffentlich mit havora exposure set archive.web public.
+    Caddy über havora-route-auth mit visibility('archive').
+  * archive.public entfällt (Schema, Hinweis archive/public). Bisher sperrte
+    false nur Caddy, der Name blieb im öffentlichen DNS.
+  * Migrationsschritt archive-public-exposure (ADR 0039): ausdrücklich
+    gesetztes public: true wird access.exposure archive.web: public,
+    public: false wird entfernt. Historische Dateien unter
+    tests/fixtures/answers-alt, Prüfung tests/test_answers_alt.py.
+  * Depends havora-core (>= 0.120.0).
+  * VM-E2E: access.exposure archive.web public.
+
+ -- Thorsten Spille <thorsten.spille@gmail.com>  Tue, 10 Nov 2026 13:53:05 +0100
+
 havora-archive (0.6.0) unstable; urgency=medium
 
   * WebUI nur noch über einen Unix-Socket (ADR 0037, Entscheidung Thorsten
