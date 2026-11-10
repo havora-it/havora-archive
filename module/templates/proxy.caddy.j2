@@ -2,8 +2,8 @@
 # Mailarchiv (WebUI von mailpiler) mit Anmeldung über Authelia (2FA) davor;
 # Remote-User setzt Caddy aus der Antwort von Authelia, ein vom Client
 # mitgeschickter Kopf wird ersetzt bzw. entfernt (forward_auth).
-# Upstream ist der Unix-Socket des WebUI (ab 0.6.0, ADR 0037). Standard
-# intern (exposure archive.web, ADR 0042), öffentlich mit
-# havora exposure set archive.web public.
+# Upstream ist der Unix-Socket des WebUI (ab 0.6.0, ADR 0037). Immer nur
+# intern (exposure archive.web Klasse internal, Entscheidung 2026-11-10):
+# fest havora-internal, auch wenn visibility() etwas anderes meldete.
 # Schnittstelle: README von havora-proxy
-import havora-route-auth {{ hostname('archive') }} {{ visibility('archive') }} unix//run/havora-proxy/archive/piler.sock
+import havora-route-auth {{ hostname('archive') }} internal unix//run/havora-proxy/archive/piler.sock

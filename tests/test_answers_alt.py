@@ -81,19 +81,20 @@ def test_with_havora_core(path):
         assert kept and new.startswith(text.splitlines()[0])
 
 
-def test_public_true_becomes_exposure():
+def test_public_true_is_ignored():
+    """Archiv immer intern (2026-11-10): public: true wird nicht mehr übernommen."""
     data = run_steps({"archive": {"public": True, "retention_years": 10}})
-    assert data == {"archive": {"retention_years": 10}, "access": {"exposure": {"archive.web": "public"}}}
+    assert data == {"archive": {"retention_years": 10}}
 
 
 def test_public_false_is_removed():
     assert run_steps({"archive": {"public": False}}) == {"archive": {}}
 
 
-def test_existing_exposure_wins():
-    data = {"archive": {"public": True}, "access": {"exposure": {"archive.web": "internal", "mail.webmail": "public"}}}
-    assert run_steps(data) == {"archive": {}, "access": {"exposure": {"archive.web": "internal",
-                                                                      "mail.webmail": "public"}}}
+def test_exposure_archive_web_removed():
+    for value in ("public", "internal"):
+        data = {"archive": {"public": True}, "access": {"exposure": {"archive.web": value, "mail.webmail": "public"}}}
+        assert run_steps(data) == {"archive": {}, "access": {"exposure": {"mail.webmail": "public"}}}
 
 
 def test_without_public_nothing():

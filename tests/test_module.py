@@ -116,9 +116,10 @@ def test_module_contract():
         assert (MODULE / program).stat().st_mode & 0o111, program
     # Namen nur unter exposure (ADR 0042); archive.public entfällt
     assert "hostnames" not in META and "internal_hostnames" not in META
-    assert [(e["id"], e["class"], e["hostnames"]) for e in META["exposure"]] == [("web", "optional", ["archive"])]
+    # Immer nur intern (Entscheidung 2026-11-10): Klasse internal, kein Schalter
+    assert [(e["id"], e["class"], e["hostnames"]) for e in META["exposure"]] == [("web", "internal", ["archive"])]
     (web,) = META["exposure"]
-    assert web.get("default", "internal") == "internal" and web["needs"] == ["identity.sso"]
+    assert "default" not in web and "needs" not in web
     for key in ("label", "reason", "if_internal"):
         assert web[key]["de"] and web[key]["en"]
     assert "public" not in SCHEMA["properties"]["archive"]["properties"]
@@ -261,11 +262,11 @@ def test_nginx_remote_user_and_no_local_login():
 
 def test_proxy_route_with_authelia():
     sock = "unix//run/havora-proxy/archive/piler.sock"
-    # Standard intern, öffentlich mit access.exposure archive.web: public (ADR 0042)
+    # Immer intern (2026-11-10), auch wenn access.exposure etwas anderes sagte
     assert f"import havora-route-auth archive.muster.de internal {sock}\n" in render("proxy.caddy.j2")
     config = copy.deepcopy(CONFIG)
     config["access"]["exposure"] = {"archive.web": "public"}
-    assert f"import havora-route-auth archive.muster.de public {sock}\n" in render("proxy.caddy.j2", config)
+    assert f"import havora-route-auth archive.muster.de internal {sock}\n" in render("proxy.caddy.j2", config)
     config = copy.deepcopy(CONFIG)
     config["domain"]["hostnames"] = {"archive": "archiv"}
     assert "archiv.muster.de" in render("proxy.caddy.j2", config)
