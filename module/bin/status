@@ -7,7 +7,8 @@ Eine Zeile je Dienst im Format des Checkmk-Local-Checks ohne Präfix:
 - Archiv: Container aktiv, Anzahl Mails, letzte archivierte Mail; CRIT,
   wenn Mails, die Stalwart in den letzten 24 h angenommen hat (havora-mail
   intake --json), nicht bei der Journal-Brücke angekommen sind (ohne die
-  Dienstkonten havora-smtp-<modul>, außer mit archive.system_mail). Keine
+  Dienstkonten havora-smtp-<modul>: Sie gehen nur mit archive.system_mail
+  ins Archiv, die Brücke zählt sie getrennt). Keine
   angenommene Mail ist OK: Die Warnung „keine Mail angenommen“ meldet
   havora-mail („Mail Eingang“, Entscheidung Thorsten 2026-11-16)
 - Archiv Journal: Socket lauscht (havora-archive-journal.socket) und die
@@ -173,7 +174,7 @@ def mail_intake():
     return json.loads(done.stdout), None
 
 
-def compare(intake, journal, system_mail):
+def compare(intake, journal):
     """(angenommen, fehlend, Beginn) der Zählung; None, wenn die Brücke noch nicht zählt."""
     since = journal.get("received_since")
     if not since:
@@ -183,7 +184,7 @@ def compare(intake, journal, system_mail):
     expected = 0
     for event in intake.get("events") or []:
         account = (event.get("account") or "").lower()
-        if not system_mail and account.startswith(SYSTEM_ACCOUNT):
+        if account.startswith(SYSTEM_ACCOUNT):
             continue
         if start <= float(event["time"]) <= end:
             expected += 1
@@ -201,7 +202,7 @@ def archive_line(info, journal, conf):
     except (RuntimeError, OSError, ValueError) as e:
         line(UNKNOWN, "Archiv", f"{archived}; Vergleich mit Stalwart nicht möglich: {e}", f"mails={total}")
         return
-    result = compare(intake, journal, bool(conf.get("system_mail"))) if intake is not None else None
+    result = compare(intake, journal) if intake is not None else None
     if result is None:
         reason = reason or "die Journal-Brücke zählt erst nach ihrem Neustart (havora-archive ab 0.9.0)"
         line(OK, "Archiv", f"{archived} (ohne Vergleich mit Stalwart: {reason})", f"mails={total}")

@@ -955,6 +955,76 @@ def step_stats():
           f"Store {store['used']} B belegt, Spool {doc['queue']['spool']}, Reichweite {doc['rate']['days_left']} Tage")
 
 
+def status_line(name, command=("/usr/share/havora/modules/archive/bin/status",)):
+    out = subprocess.run(list(command), capture_output=True, text=True, timeout=300).stdout
+    found = re.search(rf'^(\d) "{re.escape(name)}" (.*)$', out, re.M)
+    if not found:
+        fail(f"kein Statusdienst {name}: {out}")
+    return int(found.group(1)), found.group(2)
+
+
+def step_intake_ok():
+    """Angenommene Mails (havora-mail intake) alle bei der Brücke: Archiv OK; Mail Eingang OK.
+
+    Mails der letzten 5 min zählen noch nicht (Karenz): bis 9 min warten,
+    bis mindestens die Nutzermails (587, 465, Webmailer, 25) verglichen sind."""
+    deadline = time.time() + 540
+    while True:
+        state_, text = status_line("Archiv")
+        found = re.search(r"alle (\d+) Mails, die Stalwart", text)
+        if state_ == 0 and found and int(found.group(1)) >= 4:
+            break
+        if state_ != 0 or time.time() > deadline:
+            fail(f"Archiv: {state_} {text}")
+        time.sleep(20)
+    print(f"OK Archiv: {text[:160]}")
+    state_, text = status_line("Mail Eingang", ("havora-mail", "status"))
+    if state_ != 0 or "letzte Mail von außen vor" not in text:
+        fail(f"Mail Eingang: {state_} {text}")
+    print(f"OK Mail Eingang: {text[:160]}")
+    intake = json.loads(subprocess.run(["havora-mail", "intake", "--json"], capture_output=True, text=True,
+                                       check=True).stdout)
+    system = [e for e in intake["events"] if (e["account"] or "").startswith("havora-smtp-")]
+    if not system:
+        fail(f"intake: keine Mail der Dienstkonten erkannt: {intake['events']}")
+    print(f"OK intake: {intake['inbound']} von außen, {intake['submission']} versandt, davon {len(system)} "
+          "von Dienstkonten (ausgenommen ohne archive.system_mail)")
+
+
+def step_intake_missing(count):
+    """Angenommene Mails fehlen im Archiv: Archiv CRIT mit „<count> von …“ (bis 9 min, Karenz 5 min)."""
+    deadline = time.time() + 540
+    while True:
+        state_, text = status_line("Archiv")
+        if state_ == 2 and re.search(rf"(^|; ){count} von \d+ Mails, die Stalwart", text):
+            break
+        if time.time() > deadline:
+            fail(f"Archiv nicht CRIT mit {count} fehlenden: {state_} {text}")
+        time.sleep(20)
+    print(f"OK Archiv CRIT: {text[:200]}")
+
+
+def step_milter_off():
+    """Journal-Milter aus Stalwart entfernen (Fehlkonfiguration), Mail senden: angenommen, nicht archiviert."""
+    plan = Path("/root/e2e-milter-off.json")
+    plan.write_text(json.dumps({"objects": [{"object": "MtaMilter", "match": ["port"], "absent": True,
+                                             "value": {"port": 7358}}]}))
+    sc = ["/usr/share/havora/modules/mail/bin/stalwart-config", "--env-file", "/srv/hv/mail/stalwart.env"]
+    done = subprocess.run([*sc, "apply", str(plan)], capture_output=True, text=True, timeout=300)
+    if done.returncode not in (0, 3):
+        fail(f"stalwart-config apply: {done.returncode} {done.stderr.strip()[-300:]}")
+    milters = subprocess.run([*sc, "get", "MtaMilter"], capture_output=True, text=True, check=True).stdout
+    if '"port": 7358' in milters:
+        fail(f"Milter 7358 noch da: {milters[:300]}")
+    before = json.loads(Path("/srv/hv/archive/state/journal.json").read_text()).get("received", 0)
+    step_send_one("ohne-milter", "e2e-anna", f"e2e-bert@{domain()}")
+    time.sleep(20)
+    after = json.loads(Path("/srv/hv/archive/state/journal.json").read_text()).get("received", 0)
+    if after != before or archived(state()["mails"]["ohne-milter"]["subject"]) is not None:
+        fail(f"Mail trotz fehlendem Milter bei der Brücke ({before} → {after})")
+    print("OK Milter entfernt: Stalwart nimmt an, die Brücke bekommt nichts")
+
+
 def step_count():
     print(f"OK {sql('SELECT COUNT(*) FROM metadata;')[0][0]} Mails im Archiv")
 
@@ -972,7 +1042,9 @@ def main():
              "export": step_export, "spool": step_spool, "journal-down": step_journal_down,
              "journal-restart": step_journal_restart, "count": step_count, "stats": step_stats,
              "retention": step_retention, "runtime-rights": step_runtime_rights,
-             "retention-change": lambda: step_retention_change(*args), "snapshot": step_snapshot, "restore": step_restore}
+             "retention-change": lambda: step_retention_change(*args), "snapshot": step_snapshot, "restore": step_restore,
+             "intake-ok": step_intake_ok, "intake-missing": lambda: step_intake_missing(*args),
+             "milter-off": step_milter_off}
     steps[sys.argv[1]]()
 
 

@@ -300,7 +300,7 @@ def test_env_files_format():
 def test_archive_json():
     data = json.loads(render("archive.json.j2"))
     assert data == {"retention_years": 10, "purge_expired": False, "auditor_group": "havora-archive-auditors",
-                    "admin_group": "havora-archive-admins", "system_mail": False,
+                    "admin_group": "havora-archive-admins",
                     "realm": "ad.muster.de", "hostname": "archive.muster.de"}
 
 

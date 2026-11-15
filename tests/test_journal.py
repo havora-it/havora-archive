@@ -116,6 +116,14 @@ def test_mail_unchanged_with_bcc(bridge):
     assert int(minute) % 60 == 0 and 0 <= stats["last_received"] - int(minute) < 60
 
 
+def test_system_accounts_counted_apart(bridge):
+    journal, addr = bridge
+    assert milter_client.send_mail(addr, "noreply@muster.de", ["b@muster.de"], RAW,
+                                   auth="havora-smtp-identity@muster.de") == b"c"
+    stats = json.loads((journal.STATE / "journal.json").read_text())
+    assert stats["received_system"] == 1 and stats["received"] == 0 and stats["received_minutes"] == {}
+
+
 def test_received_minutes_pruned(bridge):
     journal, _ = bridge
     journal.save_stats(received=1_800_000_000.5)

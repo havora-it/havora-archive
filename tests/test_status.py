@@ -105,12 +105,11 @@ def test_grace_window_and_exceptions(tmp_path):
     # Gerade angenommen (Karenz 5 min): noch kein Vergleich
     assert run(tmp_path, journal=journal, intake=intake((NOW - 120, "inbound", None)),
                verify=GOOD_VERIFY)["Archiv"][0] == 0
-    # Dienstkonten havora-smtp-<modul> gehen ohne archive.system_mail nicht ins Archiv
+    # Dienstkonten havora-smtp-<modul> zählen nie (ins Archiv nur mit
+    # archive.system_mail, die Brücke zählt sie getrennt): Umschalten von
+    # system_mail führt nicht zu falschem CRIT
     system = intake((NOW - 3600, "submission", "havora-smtp-identity@muster.de"))
     assert run(tmp_path, journal=journal, intake=system, verify=GOOD_VERIFY)["Archiv"][0] == 0
-    s = run(tmp_path, journal=journal, intake=system, verify=GOOD_VERIFY,
-            conf={"retention_years": 10, "purge_expired": False, "system_mail": True})
-    assert s["Archiv"][0] == 2
     # Älter als 24 h zählt nicht mehr
     assert run(tmp_path, journal=journal, intake=intake((NOW - 25 * 3600, "inbound", None)),
                verify=GOOD_VERIFY)["Archiv"][0] == 0

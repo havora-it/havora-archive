@@ -107,8 +107,8 @@ Zähler und Spool der Journal-Brücke; received_minutes zählt die
 .B Havora Archiv
 vergleicht sie mit den Mails, die Stalwart in 24 Stunden angenommen hat
 .RB ( "havora-mail intake \-\-json" ,
-ohne die Dienstkonten havora-smtp-\fImodul\fR, außer mit
-archive.system_mail) und meldet CRIT, wenn welche fehlen.
+immer ohne die Dienstkonten havora-smtp-\fImodul\fR; die zählt die Brücke
+getrennt als received_system) und meldet CRIT, wenn welche fehlen.
 .SH SIEHE AUCH
 .BR havora (8),
 .BR havora-mail (8)

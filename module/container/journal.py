@@ -85,17 +85,20 @@ def load_stats():
 
 # received: Mails, die Stalwart der Brücke übergeben hat (je Minute der
 # letzten RECEIVED_KEEP Sekunden in received_minutes, seit received_since);
-# bin/status vergleicht das mit den von Stalwart angenommenen Mails
+# bin/status vergleicht das mit den von Stalwart angenommenen Mails. Mails
+# der Dienstkonten havora-smtp-<modul> (nur mit archive.system_mail hier)
+# zählen getrennt (received_system), der Vergleich nimmt sie immer aus
 stats = {"archived": 0, "spooled": 0, "failed": 0, "last_archived": None, "last_error": None,
          "last_error_text": None, "started": None, "received": 0, "received_since": None,
-         "received_minutes": {}, "last_received": None}
+         "received_minutes": {}, "last_received": None, "received_system": 0}
 RECEIVED_KEEP = 49 * 3600
+SYSTEM_ACCOUNT = "havora-smtp-"
 
 
 def save_stats(**changes):
     with lock:
         for key, value in changes.items():
-            if key in ("archived", "spooled", "failed"):
+            if key in ("archived", "spooled", "failed", "received_system"):
                 stats[key] = stats.get(key, 0) + value
             elif key == "received":
                 # value: Zeitpunkt der Übergabe
@@ -207,12 +210,19 @@ def spool(envelope, message):
     return name
 
 
+def counted(envelope, received):
+    """Zähler der Übergabe: received (Zeit) bzw. received_system für die Dienstkonten."""
+    if (envelope.get("auth") or "").lower().startswith(SYSTEM_ACCOUNT):
+        return {"received_system": 1}
+    return {"received": received}
+
+
 def archive(envelope, message, token):
     """True: archiviert oder im Spool; False: weder noch (tempfail)."""
     received = time.time()
     try:
         deliver(envelope, message, token)
-        save_stats(archived=1, last_archived=time.time(), received=received)
+        save_stats(archived=1, last_archived=time.time(), **counted(envelope, received))
         return True
     except (OSError, SmtpError) as e:
         log(f"piler nimmt nicht an ({e}), Mail in den Spool")
@@ -220,9 +230,9 @@ def archive(envelope, message, token):
             name = spool(envelope, message)
         except OSError as e2:
             log(f"FEHLER: Spool gescheitert ({e2}), tempfail an Stalwart")
-            save_stats(failed=1, last_error=time.time(), last_error_text=f"Spool: {e2}", received=received)
+            save_stats(failed=1, last_error=time.time(), last_error_text=f"Spool: {e2}", **counted(envelope, received))
             return False
-        save_stats(spooled=1, last_error=time.time(), last_error_text=str(e), received=received)
+        save_stats(spooled=1, last_error=time.time(), last_error_text=str(e), **counted(envelope, received))
         log(f"im Spool: {name}")
         return True
 

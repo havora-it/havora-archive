@@ -89,10 +89,11 @@ healthy_wait() {
 	healthy "$@"
 }
 # Nach dem Ausfalltest zählt Archiv Journal 15 min lang die Milter-Fehler
-# von Stalwart (WARN); das ist gewollt und hier erlaubt
+# von Stalwart (WARN); das ist gewollt und hier erlaubt. $1: weitere
+# erlaubte Zeile (Muster), z. B. CRIT für die Mail nach dem Snapshot
 status_ok() {
 	sut "/usr/lib/check_mk_agent/local/havora" | grep '"Havora Archiv' | tee /dev/stderr >"$out-status.txt"
-	[ "$(wc -l <"$out-status.txt")" -eq 4 ] && ! grep -E '^[123] ' "$out-status.txt" | grep -qv '^1 "Havora Archiv Journal" .*Milter-Fehler im Log von Stalwart'
+	[ "$(wc -l <"$out-status.txt")" -eq 4 ] && ! grep -E '^[123] ' "$out-status.txt" | grep -v '^1 "Havora Archiv Journal" .*Milter-Fehler im Log von Stalwart' | grep -qv "${1:-^$}"
 }
 
 if [ -z "${SKIP_SETUP:-}" ]; then
@@ -127,6 +128,7 @@ echo "== Einrichtung"
 check "havora validate" sut "havora validate"
 check "havora apply" sut "havora apply >/tmp/apply.txt 2>&1 || { grep -v -e '^  ' -e WARNUNG /tmp/apply.txt | tail -40; exit 1; }"
 check "Idempotenz: apply -n leer" sut "havora apply -n | grep -qx 'Keine Änderungen.'"
+check "havora-mail intake: Zählung der angenommenen Mails beginnt" sut "havora-mail intake"
 check "Archiv: Pod mit piler, Manticore, Journal-Brücke healthy" healthy_wait archive "index piler journal"
 check "MariaDB (havora-mariadb) healthy" healthy_wait mariadb "-"
 check "Mail healthy" healthy mail "stalwart bulwark sso clamav"
@@ -182,6 +184,7 @@ echo "== Ausfälle"
 check "piler gestoppt: Spool, WARN, Nachlieferung" ae spool
 check "Socket-Aktivierung: Brücke gestoppt bzw. im Neustart, Stalwart nimmt an" ae journal-restart
 check "Socket und Brücke gestoppt: Stalwart 451, CRIT; danach WARN (Milter-Fehler)" ae journal-down
+check "Angenommen gegen übergeben: Archiv OK (alle angenommenen Mails übergeben), Mail Eingang OK" ae intake-ok
 check "Status: Archiv, Journal, Integrität, Aufbewahrung OK" status_ok
 check "Idempotenz nach den Prüfungen: apply -n leer" sut "havora apply -n | grep -qx 'Keine Änderungen.'"
 sut "echo MESSUNG Speicher: piler \$(systemctl --user -M hv-archive@ show -P MemoryCurrent havora-archive-piler.service), MariaDB gesamt \$(systemctl --user -M hv-mariadb@ show -P MemoryCurrent havora-mariadb.service), Manticore \$(systemctl --user -M hv-archive@ show -P MemoryCurrent havora-archive-index.service), Brücke \$(systemctl --user -M hv-archive@ show -P MemoryCurrent havora-archive-journal.service) Byte" | sed 's/^/       /'
@@ -193,6 +196,7 @@ check "Mail-Datei gelöscht, archive* und mariadb/data zurück auf den Snapshot,
 check "Archiv nach der Wiederherstellung healthy" healthy_wait archive "index piler journal"
 check "Prüferin nach der Wiederherstellung über Caddy und Authelia" ae web e2e-anna intern,aussen,bcc,eingang
 check "apply -n nach der Wiederherstellung leer" sut "havora apply -n | grep -qx 'Keine Änderungen.'"
+check "Nach der Wiederherstellung: Mail nach dem Snapshot fehlt im Archiv, Archiv CRIT" ae intake-missing 1
 
 echo "== Neustart"
 sut "systemctl reboot" 2>/dev/null
@@ -203,8 +207,13 @@ check "Mail nach Neustart healthy" healthy_wait mail "stalwart bulwark sso clama
 check "Archiv nach Neustart vollständig, Integrität OK" sh -c "ssh $ssh_opts root@$ip 'python3 /root/archive-e2e.py count' && ssh $ssh_opts root@$ip 'havora-archive verify'"
 check "Neue Mail nach Neustart im Archiv" sh -c "ssh $ssh_opts root@$ip 'MAIL_ADDR=127.0.0.1 python3 /root/archive-e2e.py send-one neustart e2e-anna e2e-bert@$domain' && ssh $ssh_opts root@$ip 'python3 /root/archive-e2e.py wait neustart'"
 check "Prüferin nach Neustart über Caddy und Authelia" ae web e2e-anna intern,aussen,bcc,eingang,neustart
-check "Status nach Neustart OK (setup ausstehend erst nach 30 min eine Warnung)" status_ok
+check "Status nach Neustart OK bis auf die Mail nach dem Snapshot (setup ausstehend erst nach 30 min eine Warnung)" status_ok '^2 "Havora Archiv" .*1 von [0-9]* Mails, die Stalwart'
 check "apply -n nach Neustart leer" sut "havora apply -n | grep -qx 'Keine Änderungen.'"
+
+echo "== Milter fehlt in Stalwart"
+check "Journal-Milter entfernt: Mail angenommen, nicht bei der Brücke" ae milter-off
+check "Archiv CRIT: zwei angenommene Mails fehlen (Snapshot, ohne Milter)" ae intake-missing 2
+check "havora apply stellt den Milter wieder her, apply -n leer" sut "havora apply >/tmp/apply-milter.txt 2>&1 && /usr/share/havora/modules/mail/bin/stalwart-config --env-file /srv/hv/mail/stalwart.env get MtaMilter | grep -q '\"port\": 7358' && havora apply -n | grep -qx 'Keine Änderungen.'"
 
 if [ "$keep" != --keep ]; then
 	qm stop "$vmid" >/dev/null 2>&1
