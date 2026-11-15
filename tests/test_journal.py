@@ -110,6 +110,20 @@ def test_mail_unchanged_with_bcc(bridge):
     assert b"raw=full" in head and b"client=192.0.2.7" in head and b"auth=anna@muster.de" in head
     stats = json.loads((journal.STATE / "journal.json").read_text())
     assert stats["archived"] == 1 and stats["spool"] == 0 and stats["failed"] == 0
+    # Übergabe je Minute gezählt (bin/status vergleicht mit Stalwart)
+    assert stats["received"] == 1 and sum(stats["received_minutes"].values()) == 1
+    (minute,) = stats["received_minutes"]
+    assert int(minute) % 60 == 0 and 0 <= stats["last_received"] - int(minute) < 60
+
+
+def test_received_minutes_pruned(bridge):
+    journal, _ = bridge
+    journal.save_stats(received=1_800_000_000.5)
+    journal.save_stats(received=1_800_000_010.0)
+    journal.save_stats(received=1_800_000_000.0 + journal.RECEIVED_KEEP + 120)
+    stats = json.loads((journal.STATE / "journal.json").read_text())
+    assert stats["received"] == 3
+    assert stats["received_minutes"] == {str(int((1_800_000_000 + journal.RECEIVED_KEEP + 120) // 60 * 60)): 1}
 
 
 def test_reconstructed_when_body_without_headers(bridge):
@@ -147,6 +161,8 @@ def test_spool_and_retry(bridge):
     assert list((journal.STATE / "spool").glob("*")) == []
     stats = json.loads((journal.STATE / "journal.json").read_text())
     assert stats["archived"] == 1 and stats["spooled"] == 1 and stats["spool"] == 0
+    # Nachliefern aus dem Spool ist keine neue Übergabe
+    assert stats["received"] == 1
 
 
 def test_tempfail_only_if_spool_fails(bridge):

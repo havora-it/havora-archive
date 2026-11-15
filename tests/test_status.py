@@ -17,21 +17,34 @@ INFO = {"total": 42, "last_arrived": NOW - 600, "oldest_arrived": NOW - 86400, "
         "purge_enabled": False, "legal_holds": 1, "local_accounts_open": 0, "retention_too_short": 0}
 
 
-def run(tmp_path, units=None, info=None, journal=None, verify=None, conf=None, port="1", milter="0"):
+# Stalwart hat in 24 h nichts angenommen; die Brücke zählt seit zwei Tagen
+INTAKE_NONE = {"now": NOW, "hours": 24, "since": NOW - 30 * 86400, "covered_since": NOW - 30 * 86400,
+               "events": []}
+RECEIVED_SINCE = NOW - 2 * 86400
+
+
+def minute(ts):
+    return str(int(ts // 60 * 60))
+
+
+def run(tmp_path, units=None, info=None, journal=None, verify=None, conf=None, port="1", milter="0",
+        intake=None):
     home, state = tmp_path / "home", tmp_path / "state"
     (home / "state").mkdir(parents=True, exist_ok=True)
     state.mkdir(exist_ok=True)
     (home / "state" / "journal.json").write_text(json.dumps(journal if journal is not None else
                                                             {"archived": 42, "spool": 0, "failed": 0,
-                                                             "last_archived": NOW - 600}))
+                                                             "last_archived": NOW - 600,
+                                                             "received_since": RECEIVED_SINCE}))
     if verify is not None:
         (state / "verify.json").write_text(json.dumps(verify))
     (tmp_path / "archive.json").write_text(json.dumps(conf or {"retention_years": 10, "purge_expired": False,
-                                                               "monitoring": {"max_quiet_hours": 72}}))
+                                                               "system_mail": False}))
     env = dict(os.environ, HAVORA_HOME=str(home), HAVORA_ARCHIVE_STATE=str(state),
                HAVORA_ARCHIVE_CONF=str(tmp_path / "archive.json"), HAVORA_ARCHIVE_NOW=str(NOW),
                HAVORA_ARCHIVE_UNITS=json.dumps(units or UNITS_OK), HAVORA_ARCHIVE_INFO=json.dumps(info or INFO),
-               HAVORA_ARCHIVE_PORT_OK=port, HAVORA_ARCHIVE_MILTER_ERRORS=milter)
+               HAVORA_ARCHIVE_PORT_OK=port, HAVORA_ARCHIVE_MILTER_ERRORS=milter,
+               HAVORA_ARCHIVE_INTAKE=intake if isinstance(intake, str) else json.dumps(intake or INTAKE_NONE))
     out = subprocess.run([str(STATUS)], env=env, capture_output=True, text=True, check=True).stdout
     services = {}
     for line in out.splitlines():
@@ -49,14 +62,82 @@ def test_all_ok(tmp_path):
     s = run(tmp_path, verify=GOOD_VERIFY)
     assert {k: v[0] for k, v in s.items()} == dict.fromkeys(s, 0)
     assert "42 Mails, letzte archiviert vor 10 min" in s["Archiv"][1]
+    assert "Stalwart hat in 24 h keine Mail angenommen" in s["Archiv"][1]
     assert "Legal Hold: 1 Adressen" in s["Archiv Aufbewahrung"][1]
 
 
 def test_container_down_and_quiet(tmp_path):
     s = run(tmp_path, units=dict(UNITS_OK, **{"havora-archive-piler.service": "failed"}), verify=GOOD_VERIFY)
     assert s["Archiv"][0] == 2 and "havora-archive-piler" in s["Archiv"][1]
+    # Lange keine Mail: Über Stalwart kam nichts herein, das meldet havora-mail
+    # („Mail Eingang“); das Archiv bleibt OK (Entscheidung 2026-11-16)
     s = run(tmp_path, info=dict(INFO, last_arrived=NOW - 4 * 86400), verify=GOOD_VERIFY)
-    assert s["Archiv"][0] == 1
+    assert s["Archiv"][0] == 0 and "keine Mail angenommen" in s["Archiv"][1]
+
+
+def intake(*events):
+    return dict(INTAKE_NONE, events=[{"time": t, "kind": k, "account": a} for t, k, a in events])
+
+
+def test_accepted_and_archived(tmp_path):
+    accepted = intake((NOW - 3600, "inbound", None), (NOW - 1800, "submission", "anna@muster.de"))
+    journal = {"spool": 0, "failed": 0, "received_since": RECEIVED_SINCE,
+               "received_minutes": {minute(NOW - 3601): 1, minute(NOW - 1801): 1}}
+    s = run(tmp_path, journal=journal, intake=accepted, verify=GOOD_VERIFY)
+    assert s["Archiv"][0] == 0 and "alle 2 Mails, die Stalwart in 24 h angenommen hat" in s["Archiv"][1]
+    assert "accepted=2|missing=0" in s["Archiv"][1]
+
+
+def test_accepted_not_archived_is_crit(tmp_path):
+    """Sofort CRIT, wenn angenommene Mails nicht bei der Brücke ankommen (z. B. Milter fehlt)."""
+    accepted = intake((NOW - 3600, "inbound", None), (NOW - 1800, "submission", "anna@muster.de"))
+    journal = {"spool": 0, "failed": 0, "received_since": RECEIVED_SINCE,
+               "received_minutes": {minute(NOW - 3601): 1}}
+    s = run(tmp_path, journal=journal, intake=accepted, verify=GOOD_VERIFY)
+    assert s["Archiv"][0] == 2 and "1 von 2 Mails" in s["Archiv"][1] and "missing=1" in s["Archiv"][1]
+    # Brücke ganz ohne Mail
+    s = run(tmp_path, journal=dict(journal, received_minutes={}), intake=accepted, verify=GOOD_VERIFY)
+    assert s["Archiv"][0] == 2 and "2 von 2 Mails" in s["Archiv"][1]
+
+
+def test_grace_window_and_exceptions(tmp_path):
+    journal = {"spool": 0, "failed": 0, "received_since": RECEIVED_SINCE, "received_minutes": {}}
+    # Gerade angenommen (Karenz 5 min): noch kein Vergleich
+    assert run(tmp_path, journal=journal, intake=intake((NOW - 120, "inbound", None)),
+               verify=GOOD_VERIFY)["Archiv"][0] == 0
+    # Dienstkonten havora-smtp-<modul> gehen ohne archive.system_mail nicht ins Archiv
+    system = intake((NOW - 3600, "submission", "havora-smtp-identity@muster.de"))
+    assert run(tmp_path, journal=journal, intake=system, verify=GOOD_VERIFY)["Archiv"][0] == 0
+    s = run(tmp_path, journal=journal, intake=system, verify=GOOD_VERIFY,
+            conf={"retention_years": 10, "purge_expired": False, "system_mail": True})
+    assert s["Archiv"][0] == 2
+    # Älter als 24 h zählt nicht mehr
+    assert run(tmp_path, journal=journal, intake=intake((NOW - 25 * 3600, "inbound", None)),
+               verify=GOOD_VERIFY)["Archiv"][0] == 0
+
+
+def test_counting_starts_with_bridge_and_intake(tmp_path):
+    """Vor dem Neustart der Brücke (Update) bzw. vor Beginn der Zählung in havora-mail kein Vergleich."""
+    accepted = intake((NOW - 3600, "inbound", None))
+    journal = {"spool": 0, "failed": 0, "received_since": NOW - 1800, "received_minutes": {}}
+    s = run(tmp_path, journal=journal, intake=accepted, verify=GOOD_VERIFY)
+    assert s["Archiv"][0] == 0 and "seit 30 min keine Mail angenommen" in s["Archiv"][1]
+    s = run(tmp_path, journal={"spool": 0, "failed": 0}, intake=accepted, verify=GOOD_VERIFY)
+    assert s["Archiv"][0] == 0 and "ohne Vergleich mit Stalwart" in s["Archiv"][1]
+    late = dict(accepted, covered_since=NOW - 1800)
+    journal = dict(journal, received_since=RECEIVED_SINCE)
+    assert run(tmp_path, journal=journal, intake=late, verify=GOOD_VERIFY)["Archiv"][0] == 0
+
+
+def test_intake_unavailable(tmp_path):
+    s = run(tmp_path, intake="old", verify=GOOD_VERIFY)
+    assert s["Archiv"][0] == 0 and "havora-mail ohne intake" in s["Archiv"][1]
+    s = run(tmp_path, intake="error:journalctl: kaputt", verify=GOOD_VERIFY)
+    assert s["Archiv"][0] == 3 and "journalctl: kaputt" in s["Archiv"][1]
+    # Ohne archivierte Mail, aber angenommen: trotzdem CRIT
+    s = run(tmp_path, info=dict(INFO, total=0, last_arrived=None), intake=intake((NOW - 3600, "inbound", None)),
+            verify=GOOD_VERIFY)
+    assert s["Archiv"][0] == 2 and "noch keine Mail archiviert" in s["Archiv"][1]
 
 
 def test_journal_states(tmp_path):

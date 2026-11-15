@@ -52,7 +52,6 @@ archive:                           # Basismodul: kein Eintrag in modules.optiona
   auditor_group: havora-archive-auditors
   admin_group: havora-archive-admins
   max_message_size_mb: 100
-  monitoring: {max_quiet_hours: 72}
   log_level: info
 ```
 
@@ -96,10 +95,21 @@ Units (System): `havora-archive-setup.service` (nach dem Entsperren, wartet auf 
 
 | Dienst | OK | WARN | CRIT |
 |---|---|---|---|
-| Archiv | Container aktiv, Anzahl, letzte Mail | keine neue Mail seit `max_quiet_hours` | Container nicht aktiv, Datenbank nicht lesbar |
+| Archiv | Container aktiv, Anzahl, letzte Mail; alle Mails, die Stalwart in 24 h angenommen hat, sind bei der Brücke angekommen (bzw. keine angenommen) | – | Container nicht aktiv, Datenbank nicht lesbar, **angenommene Mails fehlen** (UNKNOWN: `havora-mail intake` gescheitert) |
 | Archiv Journal | Brücke nimmt an, Spool leer | Mails im Spool | Brücke nicht erreichbar, Mail weder archiviert noch im Spool |
 | Archiv Integrität | letzte Prüfung ohne Befund | vor > 8 Tagen bzw. nie geprüft, obwohl die älteste Mail älter als 8 Tage ist (bis zur ersten Prüfung durch den Timer OK) | Prüfsumme weicht ab, Prüfung unvollständig |
 | Archiv Aufbewahrung | Trigger, Fristen, Konten, purge wie eingestellt | purge abweichend (WebUI) | Trigger fehlen, Frist zu kurz, lokale Konten offen |
+
+### Angenommen gegen archiviert (ab 0.9.0)
+
+Entscheidung Thorsten 2026-11-16: Kommt über Stalwart keine Mail herein, ist das kein Fehler des Archivs; die Warnung meldet havora-mail („Mail Eingang“, `mail.monitoring.max_quiet_hours`). Das Archiv meldet dann OK. Kommen Mails, die Stalwart angenommen hat, nicht im Archiv an, ist das sofort **CRIT**.
+
+- **Angenommen:** `havora-mail intake --json` (havora-mail ab 0.39.0) zählt aus dem Journal von Stalwart `queue.message-queued` und `queue.authenticated-message-queued` mit dem angemeldeten Konto; Zustellberichte und vom Server erzeugte Mails zählen nicht (die laufen nicht durch den Milter). Der Zustand liegt bei havora-mail und übersteht eine Rotation von journald.
+- **Ausnahmen:** Mails der Dienstkonten `havora-smtp-<modul>` zählen nicht, außer mit `archive.system_mail: true` (dieselbe Regel wie `enable` des Milters in Stalwart).
+- **Übergeben:** Die Journal-Brücke zählt jede Mail, die Stalwart ihr in der DATA-Stufe übergibt (archiviert, im Spool oder abgewiesen), je Minute der letzten 49 h in `state/journal.json` (`received_minutes`, ab `received_since`). Verglichen wird mit der Brücke, nicht mit der Datenbank von piler: piler legt eine Mail mit derselben Message-ID nur einmal ab. Ob die übergebenen Mails auch in piler ankommen, zeigt „Archiv Journal“ (Spool, Fehler).
+- **Fenster:** die letzten 24 h, frühestens ab Beginn beider Zählungen (Neustart der Brücke nach dem Update, erster Lauf von `havora-mail intake`); Mails der letzten 5 min zählen noch nicht (Karenz), Übergaben bis 2 min vor dem Fenster schon (der Milter läuft vor der Annahme).
+- Fehlt `havora-mail intake` (havora-mail älter als 0.39.0) oder zählt die Brücke noch nicht, meldet „Archiv“ OK mit Hinweis „ohne Vergleich mit Stalwart“.
+- `archive.monitoring.max_quiet_hours` ist ohne Wirkung; die Migration `mail-monitoring-quiet` von havora-mail übernimmt den Wert nach `mail.monitoring.max_quiet_hours`.
 
 ## Datasets
 

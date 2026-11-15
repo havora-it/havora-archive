@@ -158,6 +158,9 @@ def test_schema_defaults_and_limits():
     props = SCHEMA["properties"]["archive"]["properties"]
     assert {k: v["default"] for k, v in props.items()} == {**ARCHIVE_DEFAULTS, "monitoring": {}}
     assert props["monitoring"]["properties"]["max_quiet_hours"]["default"] == 72
+    # Veraltet (0.9.0), bleibt gültig, bis die Migration von havora-mail ihn übernimmt
+    validator.validate({"monitoring": {"max_quiet_hours": 24}})
+    assert "Veraltet" in props["monitoring"]["properties"]["max_quiet_hours"]["description"]
     validator.validate({})
     for bad in ({"retention_years": 5}, {"retention_years": 31}, {"auditor_group": "a,b"}, {"unbekannt": 1},
                 {"max_message_size_mb": 5}):
@@ -297,7 +300,7 @@ def test_env_files_format():
 def test_archive_json():
     data = json.loads(render("archive.json.j2"))
     assert data == {"retention_years": 10, "purge_expired": False, "auditor_group": "havora-archive-auditors",
-                    "admin_group": "havora-archive-admins", "monitoring": {"max_quiet_hours": 72},
+                    "admin_group": "havora-archive-admins", "system_mail": False,
                     "realm": "ad.muster.de", "hostname": "archive.muster.de"}
 
 

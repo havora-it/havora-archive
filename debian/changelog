@@ -1,3 +1,24 @@
+havora-archive (0.9.0) unstable; urgency=medium
+
+  * Dienst „Archiv“ vergleicht angenommene mit übergebenen Mails
+    (Entscheidung Thorsten 2026-11-16): CRIT, sobald Mails, die Stalwart in
+    den letzten 24 h angenommen hat (havora-mail intake --json, ab
+    havora-mail 0.39.0), nicht bei der Journal-Brücke angekommen sind;
+    Ausnahme die Dienstkonten havora-smtp-<modul> ohne archive.system_mail;
+    5 min Karenz. Keine angenommene Mail ist OK: Die Warnung „keine Mail
+    angenommen“ kommt jetzt von havora-mail („Mail Eingang“). Die
+    WARN-Schwelle archive.monitoring.max_quiet_hours entfällt (Schema nimmt
+    sie noch an, ohne Wirkung; havora-mail übernimmt sie per Migration).
+  * Journal-Brücke zählt jede übergebene Mail je Minute (journal.json:
+    received, received_since, received_minutes der letzten 49 h,
+    last_received); Nachliefern aus dem Spool zählt nicht neu.
+  * archive.json: system_mail statt monitoring.
+  * Ohne havora-mail intake (älteres havora-mail) bzw. bis die Brücke nach
+    dem Update neu gestartet ist: OK mit Hinweis „ohne Vergleich mit
+    Stalwart“; scheitert der Aufruf: UNKNOWN.
+
+ -- Thorsten Spille <thorsten.spille@gmail.com>  Sun, 15 Nov 2026 22:00:00 +0100
+
 havora-archive (0.8.0) unstable; urgency=medium
 
   * Mailarchiv immer nur intern (Entscheidung Thorsten 2026-11-10):

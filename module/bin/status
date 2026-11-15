@@ -4,8 +4,12 @@
 Eine Zeile je Dienst im Format des Checkmk-Local-Checks ohne Präfix:
 <zustand> "<name>" <metriken> <text>. Läuft als root (Checkmk).
 
-- Archiv: Container aktiv, Anzahl Mails, letzte archivierte Mail
-  (WARN nach archive.monitoring.max_quiet_hours ohne neue Mail)
+- Archiv: Container aktiv, Anzahl Mails, letzte archivierte Mail; CRIT,
+  wenn Mails, die Stalwart in den letzten 24 h angenommen hat (havora-mail
+  intake --json), nicht bei der Journal-Brücke angekommen sind (ohne die
+  Dienstkonten havora-smtp-<modul>, außer mit archive.system_mail). Keine
+  angenommene Mail ist OK: Die Warnung „keine Mail angenommen“ meldet
+  havora-mail („Mail Eingang“, Entscheidung Thorsten 2026-11-16)
 - Archiv Journal: Socket lauscht (havora-archive-journal.socket) und die
   Brücke antwortet auf den Milter-Handshake (CRIT sonst: Stalwart weist
   vorläufig ab, 451), keine Milter-Fehler im Log von Stalwart der letzten
@@ -21,7 +25,9 @@ Eine Zeile je Dienst im Format des Checkmk-Local-Checks ohne Präfix:
 Umgebung für Tests: HAVORA_ARCHIVE_INFO (JSON statt havora-archive info),
 HAVORA_ARCHIVE_UNITS (JSON {unit: zustand}), HAVORA_ARCHIVE_STATE,
 HAVORA_HOME, HAVORA_ARCHIVE_CONF, HAVORA_ARCHIVE_NOW, HAVORA_ARCHIVE_PORT_OK,
-HAVORA_ARCHIVE_MILTER_ERRORS (Anzahl statt journalctl).
+HAVORA_ARCHIVE_MILTER_ERRORS (Anzahl statt journalctl), HAVORA_ARCHIVE_INTAKE
+(JSON statt havora-mail intake --json; "old": havora-mail ohne intake,
+"error:<text>": Aufruf gescheitert).
 """
 import json
 import os
@@ -44,6 +50,14 @@ USER = "hv-archive"
 # Protokoll); im Log als „(milter.io-error)“ usw.
 MILTER_ERRORS = r"\(milter\.(io-error|timeout|disconnected|frame-invalid|frame-too-large|unexpected-response|parse-error)\)"
 MILTER_WINDOW = "-15min"
+# Vergleich angenommen (Stalwart) / übergeben (Journal-Brücke): Zeitfenster,
+# Karenz für gerade angenommene Mails, Spielraum davor (der Milter läuft in
+# der DATA-Stufe, die Übergabe liegt Sekunden vor der Annahme)
+INTAKE_HOURS = 24
+INTAKE_GRACE = 300
+INTAKE_SLACK = 120
+SYSTEM_ACCOUNT = "havora-smtp-"
+HAVORA_MAIL = "/usr/sbin/havora-mail"
 
 
 def line(state, name, text, metrics="-"):
@@ -133,9 +147,81 @@ def milter_errors():
     return sum(1 for text in done.stdout.splitlines() if text.strip())
 
 
+def mail_intake():
+    """Angenommene Mails von havora-mail intake --json; (Ergebnis, Grund ohne Ergebnis).
+
+    RuntimeError, wenn der Aufruf scheitert."""
+    forced = os.environ.get("HAVORA_ARCHIVE_INTAKE")
+    if forced is not None:
+        if forced == "old":
+            return None, "havora-mail ohne intake (ab 0.39.0)"
+        if forced.startswith("error:"):
+            raise RuntimeError(forced[6:])
+        return json.loads(forced), None
+    if not Path(HAVORA_MAIL).exists():
+        return None, "havora-mail nicht installiert"
+    try:
+        done = subprocess.run([HAVORA_MAIL, "intake", "--json", "--hours", str(INTAKE_HOURS)],
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("havora-mail intake: Zeitüberschreitung")
+    if done.returncode == 2 and "intake" not in done.stderr.split("\n", 1)[0]:
+        # Älteres havora-mail kennt den Befehl nicht (Hilfe, Exit 2)
+        return None, "havora-mail ohne intake (ab 0.39.0)"
+    if done.returncode != 0:
+        raise RuntimeError(" ".join(done.stderr.split())[-200:] or f"havora-mail intake: Exit {done.returncode}")
+    return json.loads(done.stdout), None
+
+
+def compare(intake, journal, system_mail):
+    """(angenommen, fehlend, Beginn) der Zählung; None, wenn die Brücke noch nicht zählt."""
+    since = journal.get("received_since")
+    if not since:
+        return None
+    start = max(NOW - INTAKE_HOURS * 3600, float(intake.get("covered_since") or 0), float(since))
+    end = NOW - INTAKE_GRACE
+    expected = 0
+    for event in intake.get("events") or []:
+        account = (event.get("account") or "").lower()
+        if not system_mail and account.startswith(SYSTEM_ACCOUNT):
+            continue
+        if start <= float(event["time"]) <= end:
+            expected += 1
+    received = sum(int(n) for minute, n in (journal.get("received_minutes") or {}).items()
+                   if int(minute) + 60 > start - INTAKE_SLACK and int(minute) <= end)
+    return expected, max(0, expected - received), start
+
+
+def archive_line(info, journal, conf):
+    """Dienst „Archiv“ bei laufenden Containern und lesbarer Datenbank."""
+    total, last = info["total"], info["last_arrived"]
+    archived = f"{total} Mails, letzte archiviert vor {ago(last)}" if total else "noch keine Mail archiviert"
+    try:
+        intake, reason = mail_intake()
+    except (RuntimeError, OSError, ValueError) as e:
+        line(UNKNOWN, "Archiv", f"{archived}; Vergleich mit Stalwart nicht möglich: {e}", f"mails={total}")
+        return
+    result = compare(intake, journal, bool(conf.get("system_mail"))) if intake is not None else None
+    if result is None:
+        reason = reason or "die Journal-Brücke zählt erst nach ihrem Neustart (havora-archive ab 0.9.0)"
+        line(OK, "Archiv", f"{archived} (ohne Vergleich mit Stalwart: {reason})", f"mails={total}")
+        return
+    expected, missing, start = result
+    metrics = f"mails={total}|accepted={expected}|missing={missing};;1"
+    window = f"seit {ago(start)}" if NOW - start < INTAKE_HOURS * 3600 - 60 else f"in {INTAKE_HOURS} h"
+    if missing:
+        line(CRIT, "Archiv", f"{missing} von {expected} Mails, die Stalwart {window} angenommen hat, sind nicht "
+             "bei der Journal-Brücke angekommen und fehlen im Archiv (Milter 127.0.0.1:7358 in Stalwart prüfen: "
+             f"havora apply, havora-mail trace); {archived}", metrics)
+    elif expected:
+        line(OK, "Archiv", f"{archived}; alle {expected} Mails, die Stalwart {window} angenommen hat, übergeben",
+             metrics)
+    else:
+        line(OK, "Archiv", f"{archived}; Stalwart hat {window} keine Mail angenommen", metrics)
+
+
 def main():
     conf = load(CONF) or {}
-    quiet_hours = (conf.get("monitoring") or {}).get("max_quiet_hours", 72)
     states = unit_states()
     down = [u.removesuffix(".service") for u, s in states.items() if s != "active" and u != SOCKET]
     try:
@@ -150,15 +236,7 @@ def main():
     elif info is None:
         line(CRIT, "Archiv", f"Datenbank nicht lesbar: {error}")
     else:
-        total, last = info["total"], info["last_arrived"]
-        metrics = f"mails={total}"
-        if not total:
-            line(OK, "Archiv", "aktiv, noch keine Mail archiviert", metrics)
-        elif quiet_hours and NOW - last > quiet_hours * 3600:
-            line(WARN, "Archiv", f"{total} Mails, letzte vor {ago(last)} (seit über {quiet_hours} h keine "
-                 "neue: Journal von havora-mail prüfen)", metrics)
-        else:
-            line(OK, "Archiv", f"{total} Mails, letzte archiviert vor {ago(last)}", metrics)
+        archive_line(info, load(HOME / "state" / "journal.json") or {}, conf)
 
     # Archiv Journal
     journal = load(HOME / "state" / "journal.json") or {}

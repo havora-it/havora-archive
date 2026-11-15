@@ -3,5 +3,5 @@
 {%- set a = config.archive -%}
 {{ {"retention_years": a.retention_years, "purge_expired": a.purge_expired,
     "auditor_group": a.auditor_group, "admin_group": a.admin_group,
-    "monitoring": a.monitoring, "realm": config.identity.realm | lower,
+    "system_mail": a.system_mail, "realm": config.identity.realm | lower,
     "hostname": hostname('archive')} | tojson(indent=1) }}
