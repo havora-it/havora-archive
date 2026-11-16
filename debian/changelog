@@ -1,3 +1,10 @@
+havora-archive (0.10.0) unstable; urgency=medium
+
+  * module.yaml: tier standard (Standard, ADR 0045) statt base.
+  * Depends: havora-core (>= 0.138.0) für die neuen Werte von tier.
+
+ -- Thorsten Spille <thorsten.spille@gmail.com>  Mon, 16 Nov 2026 19:39:02 +0100
+
 havora-archive (0.9.0) unstable; urgency=medium
 
   * Dienst „Archiv“ vergleicht angenommene mit übergebenen Mails
