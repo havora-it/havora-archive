@@ -16,6 +16,10 @@ havora-archive (0.9.0) unstable; urgency=medium
     last_received, Dienstkonten als received_system); Nachliefern aus dem
     Spool zählt nicht neu.
   * archive.json ohne monitoring.
+  * Mails in der Karenz nennt „Archiv“ als „gerade angenommen“.
+  * E2E: Vergleich angenommen/übergeben (OK, CRIT nach Wiederherstellung
+    und ohne Milter); MariaDB-Komponente heißt mariadb; Testnetz
+    (Namespace extern, Wurzel der ACME-CA) vor den Mails abgesichert.
   * Ohne havora-mail intake (älteres havora-mail) bzw. bis die Brücke nach
     dem Update neu gestartet ist: OK mit Hinweis „ohne Vergleich mit
     Stalwart“; scheitert der Aufruf: UNKNOWN.

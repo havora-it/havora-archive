@@ -103,8 +103,8 @@ def test_accepted_not_archived_is_crit(tmp_path):
 def test_grace_window_and_exceptions(tmp_path):
     journal = {"spool": 0, "failed": 0, "received_since": RECEIVED_SINCE, "received_minutes": {}}
     # Gerade angenommen (Karenz 5 min): noch kein Vergleich
-    assert run(tmp_path, journal=journal, intake=intake((NOW - 120, "inbound", None)),
-               verify=GOOD_VERIFY)["Archiv"][0] == 0
+    s = run(tmp_path, journal=journal, intake=intake((NOW - 120, "inbound", None)), verify=GOOD_VERIFY)
+    assert s["Archiv"][0] == 0 and "(1 gerade angenommen, Vergleich nach 5 min)" in s["Archiv"][1]
     # Dienstkonten havora-smtp-<modul> zählen nie (ins Archiv nur mit
     # archive.system_mail, die Brücke zählt sie getrennt): Umschalten von
     # system_mail führt nicht zu falschem CRIT

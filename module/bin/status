@@ -175,22 +175,24 @@ def mail_intake():
 
 
 def compare(intake, journal):
-    """(angenommen, fehlend, Beginn) der Zählung; None, wenn die Brücke noch nicht zählt."""
+    """(angenommen, fehlend, Beginn, in der Karenz) der Zählung; None, wenn die Brücke noch nicht zählt."""
     since = journal.get("received_since")
     if not since:
         return None
     start = max(NOW - INTAKE_HOURS * 3600, float(intake.get("covered_since") or 0), float(since))
     end = NOW - INTAKE_GRACE
-    expected = 0
+    expected = pending = 0
     for event in intake.get("events") or []:
         account = (event.get("account") or "").lower()
         if account.startswith(SYSTEM_ACCOUNT):
             continue
         if start <= float(event["time"]) <= end:
             expected += 1
+        elif float(event["time"]) > end:
+            pending += 1
     received = sum(int(n) for minute, n in (journal.get("received_minutes") or {}).items()
                    if int(minute) + 60 > start - INTAKE_SLACK and int(minute) <= end)
-    return expected, max(0, expected - received), start
+    return expected, max(0, expected - received), start, pending
 
 
 def archive_line(info, journal, conf):
@@ -207,7 +209,8 @@ def archive_line(info, journal, conf):
         reason = reason or "die Journal-Brücke zählt erst nach ihrem Neustart (havora-archive ab 0.9.0)"
         line(OK, "Archiv", f"{archived} (ohne Vergleich mit Stalwart: {reason})", f"mails={total}")
         return
-    expected, missing, start = result
+    expected, missing, start, pending = result
+    later = f" ({pending} gerade angenommen, Vergleich nach {INTAKE_GRACE // 60} min)" if pending else ""
     metrics = f"mails={total}|accepted={expected}|missing={missing};;1"
     window = f"seit {ago(start)}" if NOW - start < INTAKE_HOURS * 3600 - 60 else f"in {INTAKE_HOURS} h"
     if missing:
@@ -215,10 +218,10 @@ def archive_line(info, journal, conf):
              "bei der Journal-Brücke angekommen und fehlen im Archiv (Milter 127.0.0.1:7358 in Stalwart prüfen: "
              f"havora apply, havora-mail trace); {archived}", metrics)
     elif expected:
-        line(OK, "Archiv", f"{archived}; alle {expected} Mails, die Stalwart {window} angenommen hat, übergeben",
-             metrics)
+        line(OK, "Archiv", f"{archived}; alle {expected} Mails, die Stalwart {window} angenommen hat, übergeben"
+             + later, metrics)
     else:
-        line(OK, "Archiv", f"{archived}; Stalwart hat {window} keine Mail angenommen", metrics)
+        line(OK, "Archiv", f"{archived}; Stalwart hat {window} keine Mail angenommen" + later, metrics)
 
 
 def main():

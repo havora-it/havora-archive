@@ -996,7 +996,7 @@ def step_intake_missing(count):
     deadline = time.time() + 540
     while True:
         state_, text = status_line("Archiv")
-        if state_ == 2 and re.search(rf"(^|; ){count} von \d+ Mails, die Stalwart", text):
+        if state_ == 2 and re.search(rf"(^|\s){count} von \d+ Mails, die Stalwart", text):
             break
         if time.time() > deadline:
             fail(f"Archiv nicht CRIT mit {count} fehlenden: {state_} {text}")

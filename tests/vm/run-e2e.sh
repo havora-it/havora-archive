@@ -130,7 +130,7 @@ check "havora apply" sut "havora apply >/tmp/apply.txt 2>&1 || { grep -v -e '^  
 check "Idempotenz: apply -n leer" sut "havora apply -n | grep -qx 'Keine Änderungen.'"
 check "havora-mail intake: Zählung der angenommenen Mails beginnt" sut "havora-mail intake"
 check "Archiv: Pod mit piler, Manticore, Journal-Brücke healthy" healthy_wait archive "index piler journal"
-check "MariaDB (havora-mariadb) healthy" healthy_wait mariadb "-"
+check "MariaDB (havora-mariadb) healthy" healthy_wait mariadb "mariadb"
 check "Mail healthy" healthy mail "stalwart bulwark sso clamav"
 check "Datasets (index 16K, export 1M ohne Snapshots, kein archive/db), Konfiguration 0600, Quadlets ohne Secrets" sut "zfs get -H -o value recordsize rpool/hv/archive/index | grep -qx 16K && zfs get -H -o value recordsize rpool/hv/archive/export | grep -qx 1M && zfs get -H -o value com.sun:auto-snapshot rpool/hv/archive/export | grep -qx false && ! zfs list rpool/hv/archive/db >/dev/null 2>&1 && test \"\$(stat -c '%a %U' /srv/hv/archive/conf/piler.conf)\" = '600 hv-archive' && test \"\$(stat -c '%a %U' /srv/hv/archive/schema/schema.env)\" = '600 hv-archive' && ! test -e /etc/havora/archive-db.env && ! grep -rqF \"\$(sed -n 's/^MYSQL_PASSWORD=//p' /srv/hv/archive/schema/schema.env)\" /etc/containers/systemd/ /srv/hv/archive/conf /srv/hv/archive/etc"
 check "Ports: 7358 nur 127.0.0.1, kein 18090 (WebUI nur Unix-Socket), piler-smtp nicht auf dem Host" sut "ss -Htln | awk '{print \$4}' >/tmp/ports.txt; test \"\$(grep -E ':(18090|7358)\$' /tmp/ports.txt | sort -u | tr '\\n' ' ')\" = '127.0.0.1:7358 ' && ! grep -qE ':(25|12525)\$' /tmp/ports.txt"
@@ -148,6 +148,9 @@ check "Geräte-Passwörter e2e-anna, e2e-bert" sh -c "ssh $ssh_opts root@$ip 'MA
 check "TOTP e2e-anna (Prüferin) und e2e-bert" sh -c "ssh $ssh_opts root@$ip 'python3 /root/identity-e2e.py totp' && ssh $ssh_opts root@$ip 'python3 /root/identity-e2e.py totp-bert'"
 
 echo "== Mails ins Archiv"
+# Testnetz absichern (Lauf 2026-11-15: Namespace extern und Wurzel der
+# ACME-CA fehlten hier, nicht reproduzierbar): fehlt etwas, neu anlegen
+check "Testnetz vor den Mails: Namespace extern, Wurzel der ACME-CA" sut "uptime; ip netns list | grep -q '^extern' || E2E_DOMAIN=$domain bash /root/e2e/checks.sh externnetz; grep -q 'BEGIN CERTIFICATE' /root/e2e-acme-root.pem || curl -sk https://127.0.0.1:15000/roots/0 >/root/e2e-acme-root.pem; grep -q 'BEGIN CERTIFICATE' /root/e2e-acme-root.pem && ip netns list | grep -q '^extern'"
 check "Senden: intern, nach außen, mit Bcc (587, e2e-anna)" ae send
 check "Senden: eingehend über 25 von außen (Namespace extern)" ext send-inbound
 check "Senden: 465 (TLS) und Webmailer (JMAP-EmailSubmission) an e2e-bert" ae send-paths
