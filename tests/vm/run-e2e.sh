@@ -204,9 +204,10 @@ check "Nach der Wiederherstellung: Mail nach dem Snapshot fehlt im Archiv, Archi
 echo "== Neustart"
 sut "systemctl reboot" 2>/dev/null
 check "Testserver wieder erreichbar" wait_sut
-# Namespace extern ist nach dem Neustart weg; ohne ihn fehlt 192.0.2.1 und
-# das Caddyfile änderte sich (apply -n nicht leer)
-check "Testnetz nach dem Neustart: Namespace extern" pc externnetz
+# Namespaces extern und lan sind nach dem Neustart weg; ohne sie fehlen
+# 192.0.2.1 bzw. 192.168.77.1 und das Caddyfile änderte sich (apply -n
+# nicht leer)
+check "Testnetz nach dem Neustart: Namespaces extern und lan" sh -c "ssh $ssh_opts root@$ip 'E2E_DOMAIN=$domain bash /root/e2e/checks.sh externnetz' && ssh $ssh_opts root@$ip 'E2E_DOMAIN=$domain bash /root/e2e/checks.sh lannetz'"
 check "rpool/hv entsperrt" sut "timeout 120 sh -c 'until test \$(zfs get -H -o value keystatus rpool/hv) = available; do sleep 3; done'"
 check "Archiv nach Neustart healthy" healthy_wait archive "index piler journal"
 check "Mail nach Neustart healthy" healthy_wait mail "stalwart bulwark sso clamav"
