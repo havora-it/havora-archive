@@ -46,12 +46,13 @@
           "type": "object",
           "additionalProperties": false,
           "default": {},
+          "description": "Veraltet (ab havora-archive 0.9.0), siehe max_quiet_hours",
           "properties": {
             "max_quiet_hours": {
               "type": "integer",
               "minimum": 0,
               "default": 72,
-              "description": "Dienst Archiv auf WARN, wenn so lange keine neue Mail archiviert wurde (0: aus)."
+              "description": "Veraltet, ohne Wirkung (ab havora-archive 0.9.0): Kommt über Stalwart keine Mail herein, warnt havora-mail (mail.monitoring.max_quiet_hours, Dienst „Mail Eingang“); das Archiv meldet CRIT, wenn angenommene Mails nicht ankommen. Die Migration mail-monitoring-quiet von havora-mail übernimmt den Wert dorthin."
             }
           }
         },

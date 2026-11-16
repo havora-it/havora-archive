@@ -89,10 +89,11 @@ healthy_wait() {
 	healthy "$@"
 }
 # Nach dem Ausfalltest zählt Archiv Journal 15 min lang die Milter-Fehler
-# von Stalwart (WARN); das ist gewollt und hier erlaubt
+# von Stalwart (WARN); das ist gewollt und hier erlaubt. $1: weitere
+# erlaubte Zeile (Muster), z. B. CRIT für die Mail nach dem Snapshot
 status_ok() {
 	sut "/usr/lib/check_mk_agent/local/havora" | grep '"Havora Archiv' | tee /dev/stderr >"$out-status.txt"
-	[ "$(wc -l <"$out-status.txt")" -eq 4 ] && ! grep -E '^[123] ' "$out-status.txt" | grep -qv '^1 "Havora Archiv Journal" .*Milter-Fehler im Log von Stalwart'
+	[ "$(wc -l <"$out-status.txt")" -eq 4 ] && ! grep -E '^[123] ' "$out-status.txt" | grep -v '^1 "Havora Archiv Journal" .*Milter-Fehler im Log von Stalwart' | grep -qv "${1:-^$}"
 }
 
 if [ -z "${SKIP_SETUP:-}" ]; then
@@ -127,8 +128,9 @@ echo "== Einrichtung"
 check "havora validate" sut "havora validate"
 check "havora apply" sut "havora apply >/tmp/apply.txt 2>&1 || { grep -v -e '^  ' -e WARNUNG /tmp/apply.txt | tail -40; exit 1; }"
 check "Idempotenz: apply -n leer" sut "havora apply -n | grep -qx 'Keine Änderungen.'"
+check "havora-mail intake: Zählung der angenommenen Mails beginnt" sut "havora-mail intake"
 check "Archiv: Pod mit piler, Manticore, Journal-Brücke healthy" healthy_wait archive "index piler journal"
-check "MariaDB (havora-mariadb) healthy" healthy_wait mariadb "-"
+check "MariaDB (havora-mariadb) healthy" healthy_wait mariadb "mariadb"
 check "Mail healthy" healthy mail "stalwart bulwark sso clamav"
 check "Datasets (index 16K, export 1M ohne Snapshots, kein archive/db), Konfiguration 0600, Quadlets ohne Secrets" sut "zfs get -H -o value recordsize rpool/hv/archive/index | grep -qx 16K && zfs get -H -o value recordsize rpool/hv/archive/export | grep -qx 1M && zfs get -H -o value com.sun:auto-snapshot rpool/hv/archive/export | grep -qx false && ! zfs list rpool/hv/archive/db >/dev/null 2>&1 && test \"\$(stat -c '%a %U' /srv/hv/archive/conf/piler.conf)\" = '600 hv-archive' && test \"\$(stat -c '%a %U' /srv/hv/archive/schema/schema.env)\" = '600 hv-archive' && ! test -e /etc/havora/archive-db.env && ! grep -rqF \"\$(sed -n 's/^MYSQL_PASSWORD=//p' /srv/hv/archive/schema/schema.env)\" /etc/containers/systemd/ /srv/hv/archive/conf /srv/hv/archive/etc"
 check "Ports: 7358 nur 127.0.0.1, kein 18090 (WebUI nur Unix-Socket), piler-smtp nicht auf dem Host" sut "ss -Htln | awk '{print \$4}' >/tmp/ports.txt; test \"\$(grep -E ':(18090|7358)\$' /tmp/ports.txt | sort -u | tr '\\n' ' ')\" = '127.0.0.1:7358 ' && ! grep -qE ':(25|12525)\$' /tmp/ports.txt"
@@ -146,6 +148,9 @@ check "Geräte-Passwörter e2e-anna, e2e-bert" sh -c "ssh $ssh_opts root@$ip 'MA
 check "TOTP e2e-anna (Prüferin) und e2e-bert" sh -c "ssh $ssh_opts root@$ip 'python3 /root/identity-e2e.py totp' && ssh $ssh_opts root@$ip 'python3 /root/identity-e2e.py totp-bert'"
 
 echo "== Mails ins Archiv"
+# Testnetz absichern (Lauf 2026-11-15: Namespace extern und Wurzel der
+# ACME-CA fehlten hier, nicht reproduzierbar): fehlt etwas, neu anlegen
+check "Testnetz vor den Mails: Namespace extern, Wurzel der ACME-CA" sut "uptime; ip netns list | grep -q '^extern' || E2E_DOMAIN=$domain bash /root/e2e/checks.sh externnetz; grep -q 'BEGIN CERTIFICATE' /root/e2e-acme-root.pem || curl -sk https://127.0.0.1:15000/roots/0 >/root/e2e-acme-root.pem; grep -q 'BEGIN CERTIFICATE' /root/e2e-acme-root.pem && ip netns list | grep -q '^extern'"
 check "Senden: intern, nach außen, mit Bcc (587, e2e-anna)" ae send
 check "Senden: eingehend über 25 von außen (Namespace extern)" ext send-inbound
 check "Senden: 465 (TLS) und Webmailer (JMAP-EmailSubmission) an e2e-bert" ae send-paths
@@ -182,6 +187,7 @@ echo "== Ausfälle"
 check "piler gestoppt: Spool, WARN, Nachlieferung" ae spool
 check "Socket-Aktivierung: Brücke gestoppt bzw. im Neustart, Stalwart nimmt an" ae journal-restart
 check "Socket und Brücke gestoppt: Stalwart 451, CRIT; danach WARN (Milter-Fehler)" ae journal-down
+check "Angenommen gegen übergeben: Archiv OK (alle angenommenen Mails übergeben), Mail Eingang OK" ae intake-ok
 check "Status: Archiv, Journal, Integrität, Aufbewahrung OK" status_ok
 check "Idempotenz nach den Prüfungen: apply -n leer" sut "havora apply -n | grep -qx 'Keine Änderungen.'"
 sut "echo MESSUNG Speicher: piler \$(systemctl --user -M hv-archive@ show -P MemoryCurrent havora-archive-piler.service), MariaDB gesamt \$(systemctl --user -M hv-mariadb@ show -P MemoryCurrent havora-mariadb.service), Manticore \$(systemctl --user -M hv-archive@ show -P MemoryCurrent havora-archive-index.service), Brücke \$(systemctl --user -M hv-archive@ show -P MemoryCurrent havora-archive-journal.service) Byte" | sed 's/^/       /'
@@ -193,18 +199,30 @@ check "Mail-Datei gelöscht, archive* und mariadb/data zurück auf den Snapshot,
 check "Archiv nach der Wiederherstellung healthy" healthy_wait archive "index piler journal"
 check "Prüferin nach der Wiederherstellung über Caddy und Authelia" ae web e2e-anna intern,aussen,bcc,eingang
 check "apply -n nach der Wiederherstellung leer" sut "havora apply -n | grep -qx 'Keine Änderungen.'"
+check "Nach der Wiederherstellung: Mail nach dem Snapshot fehlt im Archiv, Archiv CRIT" ae intake-missing 1
 
 echo "== Neustart"
 sut "systemctl reboot" 2>/dev/null
 check "Testserver wieder erreichbar" wait_sut
+# Namespaces extern und lan sind nach dem Neustart weg; ohne sie fehlen
+# 192.0.2.1 bzw. 192.168.77.1 und das Caddyfile änderte sich (apply -n
+# nicht leer)
+check "Testnetz nach dem Neustart: Namespaces extern und lan" sh -c "ssh $ssh_opts root@$ip 'E2E_DOMAIN=$domain bash /root/e2e/checks.sh externnetz' && ssh $ssh_opts root@$ip 'E2E_DOMAIN=$domain bash /root/e2e/checks.sh lannetz'"
 check "rpool/hv entsperrt" sut "timeout 120 sh -c 'until test \$(zfs get -H -o value keystatus rpool/hv) = available; do sleep 3; done'"
 check "Archiv nach Neustart healthy" healthy_wait archive "index piler journal"
 check "Mail nach Neustart healthy" healthy_wait mail "stalwart bulwark sso clamav"
 check "Archiv nach Neustart vollständig, Integrität OK" sh -c "ssh $ssh_opts root@$ip 'python3 /root/archive-e2e.py count' && ssh $ssh_opts root@$ip 'havora-archive verify'"
 check "Neue Mail nach Neustart im Archiv" sh -c "ssh $ssh_opts root@$ip 'MAIL_ADDR=127.0.0.1 python3 /root/archive-e2e.py send-one neustart e2e-anna e2e-bert@$domain' && ssh $ssh_opts root@$ip 'python3 /root/archive-e2e.py wait neustart'"
 check "Prüferin nach Neustart über Caddy und Authelia" ae web e2e-anna intern,aussen,bcc,eingang,neustart
-check "Status nach Neustart OK (setup ausstehend erst nach 30 min eine Warnung)" status_ok
+check "Status nach Neustart OK bis auf die Mail nach dem Snapshot (setup ausstehend erst nach 30 min eine Warnung)" status_ok '^2 "Havora Archiv" .*1 von [0-9]* Mails, die Stalwart'
 check "apply -n nach Neustart leer" sut "havora apply -n | grep -qx 'Keine Änderungen.'"
+
+echo "== Milter fehlt in Stalwart"
+check "Journal-Milter entfernt: Mail angenommen, nicht bei der Brücke" ae milter-off
+check "Archiv CRIT: zwei angenommene Mails fehlen (Snapshot, ohne Milter)" ae intake-missing 2
+# havora apply spielt plan.json nur bei Änderungen ein; den Sollzustand stellt
+# reload her (stalwart-ctl reload)
+check "Reload von Stalwart stellt den Milter wieder her, apply -n leer" sut "systemctl --user -M hv-mail@ reload havora-mail-stalwart.service && /usr/share/havora/modules/mail/bin/stalwart-config --env-file /srv/hv/mail/stalwart.env get MtaMilter | grep -q '\"port\": 7358' && havora apply -n | grep -qx 'Keine Änderungen.'"
 
 if [ "$keep" != --keep ]; then
 	qm stop "$vmid" >/dev/null 2>&1
