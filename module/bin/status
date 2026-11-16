@@ -215,8 +215,9 @@ def archive_line(info, journal, conf):
     window = f"seit {ago(start)}" if NOW - start < INTAKE_HOURS * 3600 - 60 else f"in {INTAKE_HOURS} h"
     if missing:
         line(CRIT, "Archiv", f"{missing} von {expected} Mails, die Stalwart {window} angenommen hat, sind nicht "
-             "bei der Journal-Brücke angekommen und fehlen im Archiv (Milter 127.0.0.1:7358 in Stalwart prüfen: "
-             f"havora apply, havora-mail trace); {archived}", metrics)
+             "bei der Journal-Brücke angekommen und fehlen im Archiv (Milter 127.0.0.1:7358 in Stalwart prüfen und "
+             "wiederherstellen: systemctl --user -M hv-mail@ reload havora-mail-stalwart.service; havora-mail trace); "
+             f"{archived}", metrics)
     elif expected:
         line(OK, "Archiv", f"{archived}; alle {expected} Mails, die Stalwart {window} angenommen hat, übergeben"
              + later, metrics)

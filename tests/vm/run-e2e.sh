@@ -204,6 +204,9 @@ check "Nach der Wiederherstellung: Mail nach dem Snapshot fehlt im Archiv, Archi
 echo "== Neustart"
 sut "systemctl reboot" 2>/dev/null
 check "Testserver wieder erreichbar" wait_sut
+# Namespace extern ist nach dem Neustart weg; ohne ihn fehlt 192.0.2.1 und
+# das Caddyfile änderte sich (apply -n nicht leer)
+check "Testnetz nach dem Neustart: Namespace extern" pc externnetz
 check "rpool/hv entsperrt" sut "timeout 120 sh -c 'until test \$(zfs get -H -o value keystatus rpool/hv) = available; do sleep 3; done'"
 check "Archiv nach Neustart healthy" healthy_wait archive "index piler journal"
 check "Mail nach Neustart healthy" healthy_wait mail "stalwart bulwark sso clamav"
@@ -216,7 +219,9 @@ check "apply -n nach Neustart leer" sut "havora apply -n | grep -qx 'Keine Ände
 echo "== Milter fehlt in Stalwart"
 check "Journal-Milter entfernt: Mail angenommen, nicht bei der Brücke" ae milter-off
 check "Archiv CRIT: zwei angenommene Mails fehlen (Snapshot, ohne Milter)" ae intake-missing 2
-check "havora apply stellt den Milter wieder her, apply -n leer" sut "havora apply >/tmp/apply-milter.txt 2>&1 && /usr/share/havora/modules/mail/bin/stalwart-config --env-file /srv/hv/mail/stalwart.env get MtaMilter | grep -q '\"port\": 7358' && havora apply -n | grep -qx 'Keine Änderungen.'"
+# havora apply spielt plan.json nur bei Änderungen ein; den Sollzustand stellt
+# reload her (stalwart-ctl reload)
+check "Reload von Stalwart stellt den Milter wieder her, apply -n leer" sut "systemctl --user -M hv-mail@ reload havora-mail-stalwart.service && /usr/share/havora/modules/mail/bin/stalwart-config --env-file /srv/hv/mail/stalwart.env get MtaMilter | grep -q '\"port\": 7358' && havora apply -n | grep -qx 'Keine Änderungen.'"
 
 if [ "$keep" != --keep ]; then
 	qm stop "$vmid" >/dev/null 2>&1
