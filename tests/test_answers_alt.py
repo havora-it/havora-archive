@@ -72,6 +72,7 @@ def test_with_havora_core(path):
 
     class Module:
         name = SECTION
+        tier = "standard"      # ab havora-core 0.138.0 (Stufen-Migrationsschritt)
     Module.path = MODULE
     text = path.read_text()
     data, changes = migrate.plan(yaml.safe_load(text), migrate.load_steps({SECTION: Module}))

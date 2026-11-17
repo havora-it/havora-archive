@@ -16,7 +16,7 @@ package: havora-archive
 # Basismodul (Entscheidung Thorsten 2026-11-05, F1): aktiv, sobald das
 # Paket installiert ist. Es kommt mit havora-mail über dessen requires
 # (archive), nicht über ein Depends im Paket von havora-mail
-tier: base
+tier: standard
 user: hv-archive
 ldap_accounts:
   - name: archive
