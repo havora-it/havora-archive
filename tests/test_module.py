@@ -105,7 +105,7 @@ def piler_conf(config=None):
 
 
 def test_module_contract():
-    assert META["name"] == "archive" and META["package"] == "havora-archive" and META["tier"] == "base"
+    assert META["name"] == "archive" and META["package"] == "havora-archive" and META["tier"] == "standard"
     assert META["user"] == "hv-archive"
     # nicht mail: havora-mail nennt archive in requires (sonst Zyklus)
     assert META["requires"] == ["host", "identity", "proxy", "mariadb"]
