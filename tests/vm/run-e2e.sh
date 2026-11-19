@@ -226,7 +226,7 @@ echo "== Milter fehlt in Stalwart"
 check "Journal-Milter entfernt: Mail angenommen, nicht bei der Brücke" ae milter-off
 check "Archiv CRIT: zwei angenommene Mails fehlen (Snapshot, ohne Milter)" ae intake-missing 2
 # Ist-Abgleich (hooks.reconcile, havora-mail ab 0.41.0, havora-core ab
-# 0.139.0): apply -n zeigt die Abweichung, apply stellt den Milter wieder her
+# 0.141.0): apply -n zeigt die Abweichung, apply stellt den Milter wieder her
 check "apply -n zeigt den fehlenden Milter (Ist-Abgleich)" sut "havora apply -n | tee /dev/stderr | grep -q 'Ist-Abgleich: Stalwart: MtaMilter 7358: fehlt'"
 check "havora apply stellt den Milter wieder her, danach apply -n leer" sut "havora apply >/tmp/apply-reconcile.txt 2>&1 && grep 'Ist-Abgleich\\|wiederhergestellt' /tmp/apply-reconcile.txt && /usr/share/havora/modules/mail/bin/stalwart-config --env-file /srv/hv/mail/stalwart.env get MtaMilter | grep -q '\"port\": 7358' && $plan_empty"
 check "Archiv CRIT nennt havora apply" sut "/usr/share/havora/modules/archive/bin/status | grep '^2 \"Archiv\"' | grep -q 'havora apply'"
