@@ -20,7 +20,9 @@
 # erkennt ein geändertes Bit; Kennzahlen (stats); Export (Z3); Spool bei ausgefallenem piler,
 # Socket-Aktivierung (Neustart der Brücke ohne 451), 451 und CRIT ohne
 # Socket, danach WARN (Milter-Fehler bei Stalwart); purge verweigert
-# (Aufbewahrungspflicht); Wiederherstellung aus einem Snapshot (archive*
+# (Aufbewahrungspflicht); fehlender Journal-Milter: CRIT, havora apply stellt
+# ihn wieder her (Ist-Abgleich), Quittung (havora archive ack) gilt nur für
+# die bekannten Fehlfälle; Wiederherstellung aus einem Snapshot (archive*
 # und mariadb/data auf denselben Snapshot, verify OK); sichtbarer Name
 # archiv.<domain> (domain.hostnames.archive); Neustart. Danach VM löschen
 # (--keep: behalten).
@@ -220,9 +222,18 @@ check "apply -n nach Neustart leer" sut "havora apply -n | grep -qx 'Keine Ände
 echo "== Milter fehlt in Stalwart"
 check "Journal-Milter entfernt: Mail angenommen, nicht bei der Brücke" ae milter-off
 check "Archiv CRIT: zwei angenommene Mails fehlen (Snapshot, ohne Milter)" ae intake-missing 2
-# havora apply spielt plan.json nur bei Änderungen ein; den Sollzustand stellt
-# reload her (stalwart-ctl reload)
-check "Reload von Stalwart stellt den Milter wieder her, apply -n leer" sut "systemctl --user -M hv-mail@ reload havora-mail-stalwart.service && /usr/share/havora/modules/mail/bin/stalwart-config --env-file /srv/hv/mail/stalwart.env get MtaMilter | grep -q '\"port\": 7358' && havora apply -n | grep -qx 'Keine Änderungen.'"
+# Ist-Abgleich (hooks.reconcile, havora-mail ab 0.41.0, havora-core ab
+# 0.139.0): apply -n zeigt die Abweichung, apply stellt den Milter wieder her
+check "apply -n zeigt den fehlenden Milter (Ist-Abgleich)" sut "havora apply -n | tee /dev/stderr | grep -q 'Ist-Abgleich: Stalwart: MtaMilter 7358: fehlt'"
+check "havora apply stellt den Milter wieder her, danach apply -n leer" sut "havora apply >/tmp/apply-reconcile.txt 2>&1 && grep 'Ist-Abgleich\\|wiederhergestellt' /tmp/apply-reconcile.txt && /usr/share/havora/modules/mail/bin/stalwart-config --env-file /srv/hv/mail/stalwart.env get MtaMilter | grep -q '\"port\": 7358' && havora apply -n | grep -qx 'Keine Änderungen.'"
+check "Archiv CRIT nennt havora apply" sut "/usr/share/havora/modules/archive/bin/status | grep '^2 \"Archiv\"' | grep -q 'havora apply'"
+
+echo "== Quittung (havora archive ack)"
+check "Vervollständigung: havora archive a<Tab> → ack, ack --<Tab> → --reason" sut "bash -c 'source /usr/share/bash-completion/completions/havora; COMP_WORDS=(havora archive a); COMP_CWORD=2; _havora; echo \${COMPREPLY[*]}; COMP_WORDS=(havora archive ack --r); COMP_CWORD=3; _havora; echo \${COMPREPLY[*]}' | tee /dev/stderr | tr '\\n' ' ' | grep -q '^ack --reason'"
+check "CRIT quittiert: Archiv OK mit Hinweis, Protokoll und Journal" ae ack
+check "Neue fehlende Mail nach der Quittung" ae milter-off
+check "Archiv wieder CRIT: 1 Mail seit der Quittung" ae intake-missing 1
+check "havora apply stellt den Milter wieder her, apply -n leer" sut "havora apply >/tmp/apply-reconcile2.txt 2>&1 && /usr/share/havora/modules/mail/bin/stalwart-config --env-file /srv/hv/mail/stalwart.env get MtaMilter | grep -q '\"port\": 7358' && havora apply -n | grep -qx 'Keine Änderungen.'"
 
 if [ "$keep" != --keep ]; then
 	qm stop "$vmid" >/dev/null 2>&1

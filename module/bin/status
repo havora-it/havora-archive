@@ -10,7 +10,13 @@ Eine Zeile je Dienst im Format des Checkmk-Local-Checks ohne Präfix:
   Dienstkonten havora-smtp-<modul>: Sie gehen nur mit archive.system_mail
   ins Archiv, die Brücke zählt sie getrennt). Keine
   angenommene Mail ist OK: Die Warnung „keine Mail angenommen“ meldet
-  havora-mail („Mail Eingang“, Entscheidung Thorsten 2026-11-16)
+  havora-mail („Mail Eingang“, Entscheidung Thorsten 2026-11-16).
+  Quittung (havora archive ack, Entscheidung Thorsten 2026-11-19): Die bis
+  zur Quittung bekannten Fehlfälle zählen nicht mehr (OK mit Hinweis auf
+  die Quittung, solange ihr Zeitraum in den 24 h liegt); fehlen danach
+  angenommene Mails, wieder CRIT. Protokoll in
+  /var/lib/havora-archive/acks.jsonl. Aufruf „status compare“: Vergleich
+  als JSON für havora-archive ack
 - Archiv Journal: Socket lauscht (havora-archive-journal.socket) und die
   Brücke antwortet auf den Milter-Handshake (CRIT sonst: Stalwart weist
   vorläufig ab, 451), keine Milter-Fehler im Log von Stalwart der letzten
@@ -30,11 +36,13 @@ HAVORA_ARCHIVE_MILTER_ERRORS (Anzahl statt journalctl), HAVORA_ARCHIVE_INTAKE
 (JSON statt havora-mail intake --json; "old": havora-mail ohne intake,
 "error:<text>": Aufruf gescheitert).
 """
+import datetime
 import json
 import os
 import socket
 import struct
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -59,6 +67,8 @@ INTAKE_GRACE = 300
 INTAKE_SLACK = 120
 SYSTEM_ACCOUNT = "havora-smtp-"
 HAVORA_MAIL = "/usr/sbin/havora-mail"
+# Protokoll der Quittungen (havora-archive ack), eine JSON-Zeile je Quittung
+ACKS = "acks.jsonl"
 
 
 def line(state, name, text, metrics="-"):
@@ -174,12 +184,37 @@ def mail_intake():
     return json.loads(done.stdout), None
 
 
-def compare(intake, journal):
-    """(angenommen, fehlend, Beginn, in der Karenz) der Zählung; None, wenn die Brücke noch nicht zählt."""
+def last_ack():
+    """Letzte Quittung (havora-archive ack) oder None."""
+    try:
+        lines = (STATE / ACKS).read_text().splitlines()
+    except OSError:
+        return None
+    for text in reversed(lines):
+        try:
+            ack = json.loads(text)
+            float(ack["until"])
+            return ack
+        except (ValueError, KeyError, TypeError):
+            continue
+    return None
+
+
+def compare(intake, journal, ack=None, events=None):
+    """(angenommen, fehlend, Beginn, in der Karenz) der Zählung; None, wenn die Brücke noch nicht zählt.
+
+    ack: letzte Quittung; Mails bis zu ihrem Ende (until, auf die Minute,
+    wie die Zählung der Brücke) zählen nicht mehr. events: Liste, bekommt
+    die verglichenen Annahmen."""
     since = journal.get("received_since")
     if not since:
         return None
     start = max(NOW - INTAKE_HOURS * 3600, float(intake.get("covered_since") or 0), float(since))
+    slack = INTAKE_SLACK
+    if ack and float(ack["until"]) > start:
+        # Grenze der Quittung: auf die Minute genau, ohne Spielraum davor
+        # (sonst zählten Übergaben der quittierten Zeit noch einmal)
+        start, slack = float(ack["until"]), 0
     end = NOW - INTAKE_GRACE
     expected = pending = 0
     for event in intake.get("events") or []:
@@ -188,11 +223,26 @@ def compare(intake, journal):
             continue
         if start <= float(event["time"]) <= end:
             expected += 1
+            if events is not None:
+                events.append(event)
         elif float(event["time"]) > end:
             pending += 1
     received = sum(int(n) for minute, n in (journal.get("received_minutes") or {}).items()
-                   if int(minute) + 60 > start - INTAKE_SLACK and int(minute) <= end)
+                   if int(minute) + 60 > start - slack and int(minute) <= end)
     return expected, max(0, expected - received), start, pending
+
+
+def when(ts):
+    return datetime.datetime.fromtimestamp(float(ts)).strftime("%d.%m.%Y %H:%M")
+
+
+def ack_text(ack):
+    """Hinweis auf die Quittung im Text des Dienstes Archiv."""
+    reason = " ".join(str(ack.get("reason", "")).split())
+    if len(reason) > 120:
+        reason = reason[:117] + "…"
+    return (f"quittiert: {ack.get('missing')} fehlende Mails ({when(ack['from'])} bis {when(ack['until'])}) "
+            f"von {ack.get('by', '?')} am {when(ack['time'])}: {reason} (havora archive ack --list)")
 
 
 def archive_line(info, journal, conf):
@@ -204,28 +254,58 @@ def archive_line(info, journal, conf):
     except (RuntimeError, OSError, ValueError) as e:
         line(UNKNOWN, "Archiv", f"{archived}; Vergleich mit Stalwart nicht möglich: {e}", f"mails={total}")
         return
-    result = compare(intake, journal) if intake is not None else None
+    ack = last_ack()
+    result = compare(intake, journal, ack) if intake is not None else None
     if result is None:
         reason = reason or "die Journal-Brücke zählt erst nach ihrem Neustart (havora-archive ab 0.9.0)"
         line(OK, "Archiv", f"{archived} (ohne Vergleich mit Stalwart: {reason})", f"mails={total}")
         return
     expected, missing, start, pending = result
+    # Quittung zeigen, solange ihr Zeitraum in den verglichenen 24 h liegt
+    acked = ack if ack and float(ack["until"]) == start else None
     later = f" ({pending} gerade angenommen, Vergleich nach {INTAKE_GRACE // 60} min)" if pending else ""
     metrics = f"mails={total}|accepted={expected}|missing={missing};;1"
-    window = f"seit {ago(start)}" if NOW - start < INTAKE_HOURS * 3600 - 60 else f"in {INTAKE_HOURS} h"
+    if acked:
+        window = f"seit der Quittung (vor {ago(start)})"
+    else:
+        window = f"seit {ago(start)}" if NOW - start < INTAKE_HOURS * 3600 - 60 else f"in {INTAKE_HOURS} h"
+    note = f"; {ack_text(acked)}" if acked else ""
     if missing:
         line(CRIT, "Archiv", f"{missing} von {expected} Mails, die Stalwart {window} angenommen hat, sind nicht "
-             "bei der Journal-Brücke angekommen und fehlen im Archiv (Milter 127.0.0.1:7358 in Stalwart prüfen und "
-             "wiederherstellen: systemctl --user -M hv-mail@ reload havora-mail-stalwart.service; havora-mail trace); "
-             f"{archived}", metrics)
+             "bei der Journal-Brücke angekommen und fehlen im Archiv (Journal-Milter 127.0.0.1:7358 in Stalwart "
+             "wiederherstellen: havora apply; Mails suchen: havora-mail trace; nach Klärung quittieren: havora "
+             f"archive ack --reason …); {archived}" + note, metrics)
     elif expected:
         line(OK, "Archiv", f"{archived}; alle {expected} Mails, die Stalwart {window} angenommen hat, übergeben"
-             + later, metrics)
+             + later + note, metrics)
     else:
-        line(OK, "Archiv", f"{archived}; Stalwart hat {window} keine Mail angenommen" + later, metrics)
+        line(OK, "Archiv", f"{archived}; Stalwart hat {window} keine Mail angenommen" + later + note, metrics)
+
+
+def compare_json():
+    """Aufruf „status compare“ (havora-archive ack): Vergleich wie im Dienst Archiv als JSON."""
+    journal = load(HOME / "state" / "journal.json") or {}
+    try:
+        intake, reason = mail_intake()
+    except (RuntimeError, OSError, ValueError) as e:
+        print(f"Vergleich mit Stalwart nicht möglich: {e}", file=sys.stderr)
+        return 3
+    ack = last_ack()
+    events = []
+    result = compare(intake, journal, ack, events) if intake is not None else None
+    if result is None:
+        print(json.dumps({"comparable": False, "reason": reason or "die Journal-Brücke zählt noch nicht"}))
+        return 0
+    expected, missing, start, pending = result
+    print(json.dumps({"comparable": True, "now": NOW, "from": start, "until": NOW - INTAKE_GRACE,
+                      "expected": expected, "missing": missing, "pending": pending, "events": events,
+                      "previous_ack": ack}))
+    return 0
 
 
 def main():
+    if sys.argv[1:] == ["compare"]:
+        return compare_json()
     conf = load(CONF) or {}
     states = unit_states()
     down = [u.removesuffix(".service") for u, s in states.items() if s != "active" and u != SOCKET]

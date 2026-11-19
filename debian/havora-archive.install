@@ -1,3 +1,5 @@
 module/* usr/share/havora/modules/archive
 sbin/havora-archive usr/sbin
 share/tmpfiles/havora-archive.conf usr/lib/tmpfiles.d
+completion/havora-archive usr/share/bash-completion/completions
+completion/_havora-archive usr/share/zsh/vendor-completions

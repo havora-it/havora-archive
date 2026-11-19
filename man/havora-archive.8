@@ -77,6 +77,24 @@ letzte Läufe (Löschen, Index, Integritätsprüfung) und die Adresse des
 Archivs. Nur aggregiert, ohne Adressen, Betreffs oder Fehlertexte; nur mit
 dem Laufzeitkonto der Datenbank.
 .TP
+.B ack \-\-reason \fITEXT\fR [\fB\-\-yes\fR] | \fB\-\-list\fR [\fB\-\-json\fR]
+Quittiert den CRIT von
+.B Havora Archiv
+(angenommene Mails fehlen im Archiv), nachdem die Ursache geklärt ist
+(Journal-Milter mit havora apply wiederhergestellt, Mails bei Absendern bzw.
+Empfängern angefordert). Die Begründung ist Pflicht (mindestens 10 Zeichen).
+Die Quittung gilt nur für die bis dahin bekannten Fehlfälle (Mails bis etwa
+5 Minuten vor dem Aufruf); fehlen danach angenommene Mails, meldet der
+Dienst wieder CRIT. Bis dahin zeigt er OK mit Hinweis auf die Quittung,
+solange ihr Zeitraum in den verglichenen 24 Stunden liegt. Die fehlenden
+Mails kommen dadurch nicht ins Archiv. Protokoll: eine JSON-Zeile je
+Quittung in /var/lib/havora-archive/acks.jsonl (Zeit, angemeldeter Nutzer,
+Begründung, Zeitraum, Zahl der angenommenen und fehlenden Mails, angenommene
+Mails mit Queue-ID für havora-mail trace) und eine Zeile im Journal
+(Kennung havora-archive).
+.B \-\-list
+zeigt die Quittungen.
+.TP
 .B retention-check
 Für havora module purge (module.yaml: retention): Exit 1 mit Begründung,
 solange archivierte Mails in der Frist liegen oder ein Legal Hold besteht.

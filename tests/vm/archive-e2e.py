@@ -1025,6 +1025,37 @@ def step_milter_off():
     print("OK Milter entfernt: Stalwart nimmt an, die Brücke bekommt nichts")
 
 
+def step_ack():
+    """havora archive ack: CRIT quittieren; danach OK mit Hinweis, Protokoll und Journal; ohne Fehlfall nichts."""
+    state_, text = status_line("Archiv")
+    if state_ != 2:
+        fail(f"Archiv vor der Quittung nicht CRIT: {state_} {text}")
+    found = re.search(r"(\d+) von \d+ Mails, die Stalwart", text)
+    reason = "E2E: Milter von Hand entfernt, Mails beim Absender angefordert"
+    done = subprocess.run(["havora", "archive", "ack", "--reason", reason, "--yes"], capture_output=True, text=True,
+                          timeout=300)
+    if done.returncode != 0:
+        fail(f"ack: {done.returncode} {done.stdout[-300:]} {done.stderr[-300:]}")
+    print(f"OK {done.stdout.strip().splitlines()[-1][:160]}")
+    state_, text = status_line("Archiv")
+    if state_ != 0 or f"quittiert: {found.group(1)} fehlende Mails" not in text or reason not in text:
+        fail(f"Archiv nach der Quittung: {state_} {text}")
+    print(f"OK Archiv: {text[:220]}")
+    acks = [json.loads(x) for x in Path("/var/lib/havora-archive/acks.jsonl").read_text().splitlines()]
+    if acks[-1]["reason"] != reason or acks[-1]["missing"] != int(found.group(1)) or not acks[-1]["mails"]:
+        fail(f"Protokoll: {acks[-1]}")
+    journal = subprocess.run(["journalctl", "-q", "--no-pager", "-t", "havora-archive", "-g", "Archiv quittiert"],
+                             capture_output=True, text=True, timeout=60).stdout
+    if reason not in journal:
+        fail(f"Quittung nicht im Journal: {journal[-300:]}")
+    print(f"OK Protokoll und Journal: {journal.strip().splitlines()[-1][:200]}")
+    again = subprocess.run(["havora", "archive", "ack", "--reason", reason, "--yes"], capture_output=True,
+                           text=True, timeout=300)
+    if again.returncode != 1 or "Nichts zu quittieren" not in again.stdout:
+        fail(f"zweite Quittung ohne Fehlfall: {again.returncode} {again.stdout[-200:]} {again.stderr[-200:]}")
+    print("OK ohne neuen Fehlfall nichts zu quittieren")
+
+
 def step_count():
     print(f"OK {sql('SELECT COUNT(*) FROM metadata;')[0][0]} Mails im Archiv")
 
@@ -1044,7 +1075,7 @@ def main():
              "retention": step_retention, "runtime-rights": step_runtime_rights,
              "retention-change": lambda: step_retention_change(*args), "snapshot": step_snapshot, "restore": step_restore,
              "intake-ok": step_intake_ok, "intake-missing": lambda: step_intake_missing(*args),
-             "milter-off": step_milter_off}
+             "milter-off": step_milter_off, "ack": step_ack}
     steps[sys.argv[1]]()
 
 
