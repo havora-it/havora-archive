@@ -9,11 +9,13 @@ Aufruf: archive-e2e.py <schritt> [argumente], Schritte siehe main().
 MAIL_ADDR: Adresse des Servers für SMTP (192.0.2.1 aus dem Namespace
 extern, 127.0.0.1 vom Server).
 """
+import contextlib
 import grp
 import hashlib
 import http.client
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import pwd
@@ -475,7 +477,23 @@ def subjects_of(kinds):
 def step_web(user, visible, hidden="", mode="caddy"):
     """Nutzer sieht genau seine Mails (visible), andere nicht (hidden)."""
     w = Web(user, direct=(mode == "direct"))
-    w.login()
+    # Direkt nach einem Neustart von piler (Wiederherstellung, Neustart)
+    # scheitert der erste LDAP-Bind mitunter („cannot bind to ldaps://dc…“),
+    # piler leitet dann auf login.php (403): bis 2 min erneut, sichtbar
+    start = time.time()
+    while True:
+        if time.time() - start > 120:
+            w.login()
+            break
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                w.login()
+            break
+        except SystemExit:
+            time.sleep(10)
+            w = Web(user, direct=(mode == "direct"))
+    if time.time() - start > 1:
+        print(f"OK Hinweis: Anmeldung von {user} erst nach {int(time.time() - start)} s (LDAP nach Neustart)")
     text = w.search()
     for kind, subject in subjects_of(visible).items():
         if subject not in text:

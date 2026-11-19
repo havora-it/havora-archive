@@ -69,6 +69,9 @@ wait_sut() {
 	for _ in $(seq 60); do sut true 2>/dev/null && return 0; sleep 5; done
 	return 1
 }
+# Plan leer (auf dem Testserver, in sut "…"): sonst den Plan ohne Warnungen
+# und Hinweise ausgeben (grep -q verschluckte ihn bisher)
+plan_empty="{ havora apply -n >/tmp/plan-n.txt 2>&1; grep -qx 'Keine Änderungen.' /tmp/plan-n.txt || { grep -v '^WARNUNG \\|^HINWEIS ' /tmp/plan-n.txt; false; }; }"
 pc() { sut "E2E_DOMAIN=$domain bash /root/e2e/checks.sh $*"; }
 ae() { sut "python3 /root/archive-e2e.py $*"; }
 ext() { sut "ip netns exec extern env MAIL_ADDR=192.0.2.1 python3 /root/archive-e2e.py $*"; }
@@ -129,7 +132,7 @@ fi
 echo "== Einrichtung"
 check "havora validate" sut "havora validate"
 check "havora apply" sut "havora apply >/tmp/apply.txt 2>&1 || { grep -v -e '^  ' -e WARNUNG /tmp/apply.txt | tail -40; exit 1; }"
-check "Idempotenz: apply -n leer" sut "havora apply -n | grep -qx 'Keine Änderungen.'"
+check "Idempotenz: apply -n leer" sut "$plan_empty"
 check "havora-mail intake: Zählung der angenommenen Mails beginnt" sut "havora-mail intake"
 check "Archiv: Pod mit piler, Manticore, Journal-Brücke healthy" healthy_wait archive "index piler journal"
 check "MariaDB (havora-mariadb) healthy" healthy_wait mariadb "mariadb"
@@ -183,7 +186,7 @@ check "Integrität: geändertes Bit erkannt, danach wieder OK" ae tamper
 check "Export für die Betriebsprüfung (Z3)" ae export
 check "purge verweigert (Aufbewahrungspflicht, retention.check)" ae retention
 check "Legal Hold: anlegen und anzeigen" sut "havora-archive legal-hold add e2e-bert@$domain && havora-archive legal-hold list | grep -qx e2e-bert@$domain"
-check "Frist 11 Jahre: apply, Schema-Container erneuert Trigger, Frist der Mails angehoben" sut "sed -i 's/^  retention_years: 10\$/  retention_years: 11/' /var/lib/havora/havora.yaml && havora apply >/tmp/apply-frist.txt 2>&1 && python3 /root/archive-e2e.py retention-change 11 && havora apply -n | grep -qx 'Keine Änderungen.'"
+check "Frist 11 Jahre: apply, Schema-Container erneuert Trigger, Frist der Mails angehoben" sut "sed -i 's/^  retention_years: 10\$/  retention_years: 11/' /var/lib/havora/havora.yaml && havora apply >/tmp/apply-frist.txt 2>&1 && python3 /root/archive-e2e.py retention-change 11 && $plan_empty"
 
 echo "== Ausfälle"
 check "piler gestoppt: Spool, WARN, Nachlieferung" ae spool
@@ -191,7 +194,7 @@ check "Socket-Aktivierung: Brücke gestoppt bzw. im Neustart, Stalwart nimmt an"
 check "Socket und Brücke gestoppt: Stalwart 451, CRIT; danach WARN (Milter-Fehler)" ae journal-down
 check "Angenommen gegen übergeben: Archiv OK (alle angenommenen Mails übergeben), Mail Eingang OK" ae intake-ok
 check "Status: Archiv, Journal, Integrität, Aufbewahrung OK" status_ok
-check "Idempotenz nach den Prüfungen: apply -n leer" sut "havora apply -n | grep -qx 'Keine Änderungen.'"
+check "Idempotenz nach den Prüfungen: apply -n leer" sut "$plan_empty"
 sut "echo MESSUNG Speicher: piler \$(systemctl --user -M hv-archive@ show -P MemoryCurrent havora-archive-piler.service), MariaDB gesamt \$(systemctl --user -M hv-mariadb@ show -P MemoryCurrent havora-mariadb.service), Manticore \$(systemctl --user -M hv-archive@ show -P MemoryCurrent havora-archive-index.service), Brücke \$(systemctl --user -M hv-archive@ show -P MemoryCurrent havora-archive-journal.service) Byte" | sed 's/^/       /'
 
 echo "== Wiederherstellung aus einem Snapshot"
@@ -200,7 +203,7 @@ check "Mail nach dem Snapshot im Archiv" sh -c "ssh $ssh_opts root@$ip 'MAIL_ADD
 check "Mail-Datei gelöscht, archive* und mariadb/data zurück auf den Snapshot, Stand und verify OK" ae restore
 check "Archiv nach der Wiederherstellung healthy" healthy_wait archive "index piler journal"
 check "Prüferin nach der Wiederherstellung über Caddy und Authelia" ae web e2e-anna intern,aussen,bcc,eingang
-check "apply -n nach der Wiederherstellung leer" sut "havora apply -n | grep -qx 'Keine Änderungen.'"
+check "apply -n nach der Wiederherstellung leer" sut "$plan_empty"
 check "Nach der Wiederherstellung: Mail nach dem Snapshot fehlt im Archiv, Archiv CRIT" ae intake-missing 1
 
 echo "== Neustart"
@@ -217,7 +220,7 @@ check "Archiv nach Neustart vollständig, Integrität OK" sh -c "ssh $ssh_opts r
 check "Neue Mail nach Neustart im Archiv" sh -c "ssh $ssh_opts root@$ip 'MAIL_ADDR=127.0.0.1 python3 /root/archive-e2e.py send-one neustart e2e-anna e2e-bert@$domain' && ssh $ssh_opts root@$ip 'python3 /root/archive-e2e.py wait neustart'"
 check "Prüferin nach Neustart über Caddy und Authelia" ae web e2e-anna intern,aussen,bcc,eingang,neustart
 check "Status nach Neustart OK bis auf die Mail nach dem Snapshot (setup ausstehend erst nach 30 min eine Warnung)" status_ok '^2 "Havora Archiv" .*1 von [0-9]* Mails, die Stalwart'
-check "apply -n nach Neustart leer" sut "havora apply -n | grep -qx 'Keine Änderungen.'"
+check "apply -n nach Neustart leer" sut "$plan_empty"
 
 echo "== Milter fehlt in Stalwart"
 check "Journal-Milter entfernt: Mail angenommen, nicht bei der Brücke" ae milter-off
@@ -225,7 +228,7 @@ check "Archiv CRIT: zwei angenommene Mails fehlen (Snapshot, ohne Milter)" ae in
 # Ist-Abgleich (hooks.reconcile, havora-mail ab 0.41.0, havora-core ab
 # 0.139.0): apply -n zeigt die Abweichung, apply stellt den Milter wieder her
 check "apply -n zeigt den fehlenden Milter (Ist-Abgleich)" sut "havora apply -n | tee /dev/stderr | grep -q 'Ist-Abgleich: Stalwart: MtaMilter 7358: fehlt'"
-check "havora apply stellt den Milter wieder her, danach apply -n leer" sut "havora apply >/tmp/apply-reconcile.txt 2>&1 && grep 'Ist-Abgleich\\|wiederhergestellt' /tmp/apply-reconcile.txt && /usr/share/havora/modules/mail/bin/stalwart-config --env-file /srv/hv/mail/stalwart.env get MtaMilter | grep -q '\"port\": 7358' && havora apply -n | grep -qx 'Keine Änderungen.'"
+check "havora apply stellt den Milter wieder her, danach apply -n leer" sut "havora apply >/tmp/apply-reconcile.txt 2>&1 && grep 'Ist-Abgleich\\|wiederhergestellt' /tmp/apply-reconcile.txt && /usr/share/havora/modules/mail/bin/stalwart-config --env-file /srv/hv/mail/stalwart.env get MtaMilter | grep -q '\"port\": 7358' && $plan_empty"
 check "Archiv CRIT nennt havora apply" sut "/usr/share/havora/modules/archive/bin/status | grep '^2 \"Archiv\"' | grep -q 'havora apply'"
 
 echo "== Quittung (havora archive ack)"
@@ -233,7 +236,7 @@ check "Vervollständigung: havora archive a<Tab> → ack, ack --<Tab> → --reas
 check "CRIT quittiert: Archiv OK mit Hinweis, Protokoll und Journal" ae ack
 check "Neue fehlende Mail nach der Quittung" ae milter-off
 check "Archiv wieder CRIT: 1 Mail seit der Quittung" ae intake-missing 1
-check "havora apply stellt den Milter wieder her, apply -n leer" sut "havora apply >/tmp/apply-reconcile2.txt 2>&1 && /usr/share/havora/modules/mail/bin/stalwart-config --env-file /srv/hv/mail/stalwart.env get MtaMilter | grep -q '\"port\": 7358' && havora apply -n | grep -qx 'Keine Änderungen.'"
+check "havora apply stellt den Milter wieder her, apply -n leer" sut "havora apply >/tmp/apply-reconcile2.txt 2>&1 && /usr/share/havora/modules/mail/bin/stalwart-config --env-file /srv/hv/mail/stalwart.env get MtaMilter | grep -q '\"port\": 7358' && $plan_empty"
 
 if [ "$keep" != --keep ]; then
 	qm stop "$vmid" >/dev/null 2>&1
