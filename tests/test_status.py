@@ -28,10 +28,12 @@ def minute(ts):
 
 
 def run(tmp_path, units=None, info=None, journal=None, verify=None, conf=None, port="1", milter="0",
-        intake=None):
+        intake=None, acks=None):
     home, state = tmp_path / "home", tmp_path / "state"
     (home / "state").mkdir(parents=True, exist_ok=True)
     state.mkdir(exist_ok=True)
+    if acks is not None:
+        (state / "acks.jsonl").write_text("".join(json.dumps(a) + "\n" for a in acks))
     (home / "state" / "journal.json").write_text(json.dumps(journal if journal is not None else
                                                             {"archived": 42, "spool": 0, "failed": 0,
                                                              "last_archived": NOW - 600,
@@ -233,3 +235,76 @@ done
         os.environ["PATH"] = old_path
     assert states == {u: ("failed" if "piler" in u else "active") for u in module.UNITS + [module.SOCKET]}
     assert len(log.read_text().splitlines()) == 1
+
+
+def ack(until, missing=1, expected=2, by="thorsten", reason="Milter von Hand entfernt, Mails angefordert"):
+    return {"time": until + 400, "by": by, "uid": 0, "reason": reason, "from": until - 7200, "until": until,
+            "expected": expected, "missing": missing, "mails": []}
+
+
+def compare_json(tmp_path, journal, accepted, acks=None):
+    home, state = tmp_path / "home", tmp_path / "state"
+    (home / "state").mkdir(parents=True, exist_ok=True)
+    state.mkdir(exist_ok=True)
+    (home / "state" / "journal.json").write_text(json.dumps(journal))
+    if acks is not None:
+        (state / "acks.jsonl").write_text("".join(json.dumps(a) + "\n" for a in acks))
+    env = dict(os.environ, HAVORA_HOME=str(home), HAVORA_ARCHIVE_STATE=str(state), HAVORA_ARCHIVE_NOW=str(NOW),
+               HAVORA_ARCHIVE_INTAKE=json.dumps(accepted))
+    return json.loads(subprocess.run([str(STATUS), "compare"], env=env, capture_output=True, text=True,
+                                     check=True).stdout)
+
+
+def test_ack_covers_known_failures_only(tmp_path):
+    """Quittung (havora archive ack): bis zu ihrem Ende OK mit Hinweis, neue Fehlfälle wieder CRIT."""
+    accepted = intake((NOW - 7200, "inbound", None), (NOW - 3600, "submission", "anna@muster.de"))
+    journal = {"spool": 0, "failed": 0, "received_since": RECEIVED_SINCE,
+               "received_minutes": {minute(NOW - 7201): 1}}
+    assert run(tmp_path, journal=journal, intake=accepted, verify=GOOD_VERIFY)["Archiv"][0] == 2
+    until = int((NOW - 3000) // 60 * 60)
+    s = run(tmp_path, journal=journal, intake=accepted, verify=GOOD_VERIFY, acks=[ack(until)])
+    assert s["Archiv"][0] == 0, s["Archiv"]
+    assert "quittiert: 1 fehlende Mails" in s["Archiv"][1] and "von thorsten am" in s["Archiv"][1]
+    assert "Milter von Hand entfernt" in s["Archiv"][1] and "seit der Quittung" in s["Archiv"][1]
+    # Neue Mail nach der Quittung fehlt: wieder CRIT, Hinweis bleibt
+    later = intake((NOW - 7200, "inbound", None), (NOW - 3600, "submission", "anna@muster.de"),
+                   (NOW - 1200, "inbound", None))
+    s = run(tmp_path, journal=journal, intake=later, verify=GOOD_VERIFY, acks=[ack(until)])
+    assert s["Archiv"][0] == 2 and "1 von 1 Mails, die Stalwart seit der Quittung" in s["Archiv"][1]
+    assert "havora apply" in s["Archiv"][1] and "reload havora-mail-stalwart" not in s["Archiv"][1]
+    # ... und bei der Brücke angekommen: OK
+    arrived = dict(journal, received_minutes={minute(NOW - 7201): 1, minute(NOW - 1201): 1})
+    s = run(tmp_path, journal=arrived, intake=later, verify=GOOD_VERIFY, acks=[ack(until)])
+    assert s["Archiv"][0] == 0 and "alle 1 Mails" in s["Archiv"][1]
+    # Übergaben vor der Grenze der Quittung zählen nicht für die Zeit danach
+    before = dict(journal, received_minutes={minute(NOW - 7201): 1, minute(until - 30): 1})
+    s = run(tmp_path, journal=before, intake=later, verify=GOOD_VERIFY, acks=[ack(until)])
+    assert s["Archiv"][0] == 2
+
+
+def test_ack_older_than_window(tmp_path):
+    """Quittung, deren Zeitraum vor den 24 h liegt: kein Hinweis mehr, normaler Vergleich."""
+    accepted = intake((NOW - 3600, "inbound", None))
+    journal = {"spool": 0, "failed": 0, "received_since": RECEIVED_SINCE, "received_minutes": {}}
+    s = run(tmp_path, journal=journal, intake=accepted, verify=GOOD_VERIFY, acks=[ack(NOW - 30 * 3600)])
+    assert s["Archiv"][0] == 2 and "quittiert" not in s["Archiv"][1]
+    # Unlesbare Zeilen im Protokoll stören nicht; die letzte gültige gilt
+    home_state = tmp_path / "state" / "acks.jsonl"
+    home_state.write_text(json.dumps(ack(int(NOW - 600) // 60 * 60)) + "\nkaputt\n")
+    s = run(tmp_path, journal=journal, intake=accepted, verify=GOOD_VERIFY)
+    assert s["Archiv"][0] == 0 and "quittiert" in s["Archiv"][1]
+
+
+def test_compare_json(tmp_path):
+    accepted = intake((NOW - 3600, "inbound", None), (NOW - 1800, "submission", "havora-smtp-vault"),
+                      (NOW - 60, "inbound", None))
+    accepted["events"][0]["queue_id"] = "42"
+    journal = {"received_since": RECEIVED_SINCE, "received_minutes": {}}
+    res = compare_json(tmp_path, journal, accepted)
+    assert res["comparable"] and (res["expected"], res["missing"], res["pending"]) == (1, 1, 1)
+    assert res["until"] == NOW - 300 and res["from"] == NOW - 24 * 3600
+    assert [e["queue_id"] for e in res["events"]] == ["42"] and res["previous_ack"] is None
+    res = compare_json(tmp_path, journal, accepted, acks=[ack(int(NOW - 600) // 60 * 60)])
+    assert res["missing"] == 0 and res["previous_ack"]["by"] == "thorsten"
+    assert compare_json(tmp_path, {}, accepted) == {"comparable": False,
+                                                    "reason": "die Journal-Brücke zählt noch nicht"}

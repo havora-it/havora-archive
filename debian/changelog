@@ -1,3 +1,18 @@
+havora-archive (0.11.0) unstable; urgency=medium
+
+  * havora-archive ack (havora archive ack, Entscheidung Thorsten
+    2026-11-19): CRIT „Mails fehlen im Archiv“ mit Begründung quittieren.
+    Protokoll (wer, wann, Begründung, Zeitraum, Zahl, angenommene Mails mit
+    Queue-ID) in /var/lib/havora-archive/acks.jsonl und im Journal (Kennung
+    havora-archive); ack --list zeigt es. Die Quittung gilt für die bis
+    dahin bekannten Fehlfälle, neue werden wieder CRIT; Status Archiv zeigt
+    sie (OK mit Hinweis), solange ihr Zeitraum in den 24 h liegt.
+  * CRIT nennt havora apply (Ist-Abgleich von havora-mail ab 0.41.0) statt
+    des Reloads von havora-mail-stalwart.
+  * Vervollständigung für havora-archive (bash, zsh).
+
+ -- Thorsten Spille <thorsten.spille@gmail.com>  Thu, 19 Nov 2026 12:00:00 +0100
+
 havora-archive (0.10.0) unstable; urgency=medium
 
   * module.yaml: tier standard (Standard, ADR 0045) statt base.

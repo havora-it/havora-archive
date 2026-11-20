@@ -408,3 +408,67 @@ def test_export_cleanup_data_symlink(tmp_path, monkeypatch):
     with pytest.raises((cli.Fail, cli.safefs.SafeFsError)):
         cli.cmd_export(args)
     assert (keep / "wichtig").read_text() == "root" and victim_untouched(victim)
+
+
+# --- Quittung (havora archive ack, Entscheidung Thorsten 2026-11-19) ---------
+
+def ack_setup(tmp_path, monkeypatch, result):
+    import json
+    module = tmp_path / "module"
+    (module / "bin").mkdir(parents=True, exist_ok=True)
+    status = module / "bin" / "status"
+    status.write_text(f"#!/bin/sh\n[ \"$1\" = compare ] || exit 9\ncat <<'X'\n{json.dumps(result)}\nX\n")
+    status.chmod(0o755)
+    logged = []
+    monkeypatch.setattr(cli, "MODULE_DIR", module)
+    monkeypatch.setattr(cli, "STATE", tmp_path / "state")
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(cli, "journal_log", logged.append)
+    monkeypatch.setenv("SUDO_USER", "thorsten")
+    return logged
+
+
+MISSING = {"comparable": True, "now": 1_800_000_000, "from": 1_799_913_600, "until": 1_799_999_710.5,
+           "expected": 3, "missing": 1, "pending": 0, "previous_ack": None,
+           "events": [{"time": 1_799_990_000, "kind": "inbound", "account": None, "queue_id": "4711"}]}
+
+
+def test_ack_records_and_logs(tmp_path, monkeypatch, capsys):
+    import json
+    logged = ack_setup(tmp_path, monkeypatch, MISSING)
+    assert cli.main(["ack", "--reason", "Milter versehentlich entfernt", "--yes"]) == 0
+    (entry,) = [json.loads(x) for x in (tmp_path / "state" / "acks.jsonl").read_text().splitlines()]
+    assert entry["by"] == "thorsten" and entry["reason"] == "Milter versehentlich entfernt"
+    assert (entry["from"], entry["missing"], entry["expected"]) == (1_799_913_600, 1, 3)
+    # Ende auf die volle Minute aufgerundet (Zählung der Brücke je Minute)
+    assert entry["until"] == 1_799_999_760 and entry["mails"][0]["queue_id"] == "4711"
+    assert (tmp_path / "state" / "acks.jsonl").stat().st_mode & 0o077 == 0
+    assert "Archiv quittiert von thorsten" in logged[0] and "4711" in logged[0]
+    assert "Milter versehentlich entfernt" in logged[0]
+    # Zweite Quittung hängt an, --list zeigt beide
+    assert cli.main(["ack", "--reason", "noch einmal, andere Mail", "--yes"]) == 0
+    capsys.readouterr()
+    assert cli.main(["ack", "--list"]) == 0
+    out = capsys.readouterr().out
+    assert out.count("thorsten: 1 von 3 Mails fehlen") == 2
+    assert cli.main(["ack", "--list", "--json"]) == 0
+    assert len(json.loads(capsys.readouterr().out)) == 2
+
+
+def test_ack_refused(tmp_path, monkeypatch, capsys):
+    ack_setup(tmp_path, monkeypatch, MISSING)
+    assert cli.main(["ack", "--yes"]) == 1
+    assert "Begründung fehlt" in capsys.readouterr().err
+    assert cli.main(["ack", "--reason", "kurz", "--yes"]) == 1
+    # Ohne Terminal und ohne --yes keine Quittung
+    monkeypatch.setattr(cli.sys, "stdin", open("/dev/null"))
+    assert cli.main(["ack", "--reason", "Milter versehentlich entfernt"]) == 1
+    assert "Bestätigung nötig" in capsys.readouterr().err
+    assert not (tmp_path / "state" / "acks.jsonl").exists()
+    # Nichts fehlt: nichts zu quittieren
+    ack_setup(tmp_path, monkeypatch, dict(MISSING, missing=0))
+    assert cli.main(["ack", "--reason", "Milter versehentlich entfernt", "--yes"]) == 1
+    assert "Nichts zu quittieren" in capsys.readouterr().out
+    ack_setup(tmp_path, monkeypatch, {"comparable": False, "reason": "havora-mail ohne intake"})
+    assert cli.main(["ack", "--reason", "Milter versehentlich entfernt", "--yes"]) == 1
+    assert not (tmp_path / "state" / "acks.jsonl").exists()

@@ -1,0 +1,3 @@
+#compdef havora-archive
+# zsh-Vervollständigung für havora-archive (havora-core erzeugt sie beim ersten Tab aus den Parsern)
+eval "$(havora completion zsh --script /usr/sbin/havora-archive --prog havora-archive 2>/dev/null | sed 1d)"

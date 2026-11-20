@@ -1,0 +1,2 @@
+# bash-Vervollständigung für havora-archive (havora-core erzeugt sie beim ersten Tab aus den Parsern)
+eval "$(havora completion bash --script /usr/sbin/havora-archive --prog havora-archive 2>/dev/null)"

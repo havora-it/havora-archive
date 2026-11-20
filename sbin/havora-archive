@@ -16,6 +16,17 @@
                                     mailpiler (Mengen, Größen, Duplikate,
                                     Warteschlange, Speicher, letzte Läufe),
                                     nur aggregiert, ohne Adressen und Betreffs
+  havora-archive ack --reason TEXT [--yes]
+                                    CRIT „Mails fehlen im Archiv“ nach Klärung
+                                    quittieren: gilt für die bis dahin
+                                    bekannten Fehlfälle (bis 5 min vor jetzt),
+                                    neue werden wieder CRIT. Protokoll (wer,
+                                    wann, Begründung, Zeitraum, angenommene
+                                    Mails mit Queue-ID) in
+                                    /var/lib/havora-archive/acks.jsonl und im
+                                    Journal (Kennung havora-archive)
+  havora-archive ack --list [--json]
+                                    Quittungen anzeigen
   havora-archive retention-check    für havora module purge: Exit 1, solange
                                     Mails in der Frist liegen
   havora-archive purge-hook         für havora module purge: selbst angelegte
@@ -66,6 +77,10 @@ DB_HOST, DB_PORT = "169.254.1.3", "3306"
 # purge entfernt nur diese, vom Kunden angelegte bleiben
 GROUP_MARK = "havora-archive"
 ADDRESS = re.compile(r"^[^@\s'\"\\]+@[^@\s'\"\\]+$")
+# Quittungen (ack): Vergleich aus bin/status des Moduls, Protokoll
+MODULE_DIR = Path(os.environ.get("HAVORA_ARCHIVE_MODULE", "/usr/share/havora/modules/archive"))
+ACKS = "acks.jsonl"
+REASON_MIN = 10
 
 
 class Fail(Exception):
@@ -468,6 +483,98 @@ def cmd_legal_hold(args):
     return 0
 
 
+# --- Quittung fehlender Mails (Entscheidung Thorsten 2026-11-19) ---------------
+
+def operator():
+    """Wer quittiert: angemeldeter Nutzer (sudo bzw. Login der Sitzung), sonst der Nutzer des Prozesses."""
+    try:
+        login = os.getlogin()
+    except OSError:
+        login = None
+    user = pwd.getpwuid(os.getuid()).pw_name
+    return os.environ.get("SUDO_USER") or login or user
+
+
+def load_acks():
+    try:
+        lines = (STATE / ACKS).read_text().splitlines()
+    except FileNotFoundError:
+        return []
+    out = []
+    for text in lines:
+        try:
+            out.append(json.loads(text))
+        except ValueError:
+            continue
+    return out
+
+
+def journal_log(text):
+    """Quittung ins Journal (Kennung havora-archive, auch für Checkmk bzw. Revision)."""
+    import syslog
+    syslog.openlog("havora-archive", 0, syslog.LOG_AUTH)
+    syslog.syslog(syslog.LOG_NOTICE, text)
+    syslog.closelog()
+
+
+def stamp(ts):
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+
+
+def cmd_ack(args):
+    if args.list:
+        acks = load_acks()
+        if args.json:
+            print(json.dumps(acks, ensure_ascii=False, indent=1))
+            return 0
+        if not acks:
+            log("Keine Quittungen.")
+        for a in acks:
+            log(f"{stamp(a['time'])}  {a.get('by')}: {a.get('missing')} von {a.get('expected')} Mails fehlen "
+                f"({stamp(a['from'])} bis {stamp(a['until'])}); {a.get('reason')}")
+        return 0
+    reason = " ".join((args.reason or "").split())
+    if len(reason) < REASON_MIN:
+        raise Fail(f"Begründung fehlt bzw. ist zu kurz (--reason, mindestens {REASON_MIN} Zeichen), z. B. "
+                   "\"Milter am 19.11. versehentlich entfernt, Mails beim Absender angefordert\"")
+    done = subprocess.run([str(MODULE_DIR / "bin" / "status"), "compare"], stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, timeout=120)
+    if done.returncode != 0:
+        raise Fail(" ".join(done.stderr.split())[-300:] or f"Vergleich gescheitert (Exit {done.returncode})")
+    result = json.loads(done.stdout)
+    if not result.get("comparable"):
+        raise Fail(f"nichts zu quittieren: kein Vergleich mit Stalwart ({result.get('reason')})")
+    if not result["missing"]:
+        log(f"Nichts zu quittieren: alle {result['expected']} angenommenen Mails seit {stamp(result['from'])} "
+            "sind bei der Journal-Brücke angekommen.")
+        return 1
+    # Ende auf die volle Minute (Zählung der Brücke je Minute)
+    until = -(-int(result["until"]) // 60) * 60
+    ack = {"time": time.time(), "by": operator(), "uid": os.getuid(), "reason": reason,
+           "from": result["from"], "until": until, "expected": result["expected"], "missing": result["missing"],
+           "mails": [{"time": e.get("time"), "kind": e.get("kind"), "account": e.get("account"),
+                      "queue_id": e.get("queue_id")} for e in result.get("events") or []]}
+    log(f"Quittung: {ack['missing']} von {ack['expected']} angenommenen Mails fehlen im Archiv "
+        f"({stamp(ack['from'])} bis {stamp(until)}). Die fehlenden Mails kommen dadurch nicht ins Archiv.")
+    if not args.yes:
+        if not sys.stdin.isatty():
+            raise Fail("Bestätigung nötig: im Terminal aufrufen oder --yes")
+        if input("Quittieren? [j/N] ").strip().lower() not in ("j", "ja", "y", "yes"):
+            log("Abgebrochen, nichts quittiert.")
+            return 1
+    STATE.mkdir(parents=True, exist_ok=True)
+    fd = os.open(STATE / ACKS, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "a") as f:
+        f.write(json.dumps(ack, ensure_ascii=False, separators=(",", ":")) + "\n")
+    ids = ", ".join(str(m["queue_id"]) for m in ack["mails"][:20] if m.get("queue_id"))
+    journal_log(f"Archiv quittiert von {ack['by']} (uid {ack['uid']}): {ack['missing']} von {ack['expected']} "
+                f"angenommenen Mails fehlen, {stamp(ack['from'])} bis {stamp(until)}; Begründung: {reason}"
+                + (f"; Queue-IDs der angenommenen Mails: {ids}" if ids else ""))
+    log("Quittiert. havora status zeigt Archiv OK mit Hinweis auf die Quittung; fehlen danach angenommene "
+        "Mails, wieder CRIT.")
+    return 0
+
+
 # --- havora module purge (retention.check, hooks.purge) -----------------------
 
 def cmd_retention_check(args):
@@ -725,6 +832,11 @@ def main(argv=None):
     sub.add_parser("info", help="Kennzahlen als JSON")
     st = sub.add_parser("stats", help="Kennzahlen der Statusseite (nur aggregiert)")
     st.add_argument("--json", action="store_true", help="Ausgabe als JSON")
+    ack = sub.add_parser("ack", help="CRIT „Mails fehlen im Archiv“ mit Begründung quittieren (protokolliert)")
+    ack.add_argument("--reason", help=f"Begründung (Pflicht, mindestens {REASON_MIN} Zeichen)")
+    ack.add_argument("--yes", action="store_true", help="ohne Rückfrage")
+    ack.add_argument("--list", action="store_true", help="Quittungen anzeigen")
+    ack.add_argument("--json", action="store_true", help="mit --list: als JSON")
     # für havora module purge (module.yaml: retention, hooks.purge)
     sub.add_parser("retention-check", help="Exit 1, solange Mails in der Frist liegen (havora module purge)")
     sub.add_parser("purge-hook", help="Aufräumen bei havora module purge (AD-Gruppen, Zustand)")
@@ -734,7 +846,7 @@ def main(argv=None):
         return 1
     try:
         return {"setup": cmd_setup, "verify": cmd_verify, "export": cmd_export,
-                "legal-hold": cmd_legal_hold, "info": cmd_info, "stats": cmd_stats,
+                "legal-hold": cmd_legal_hold, "info": cmd_info, "stats": cmd_stats, "ack": cmd_ack,
                 "retention-check": cmd_retention_check, "purge-hook": cmd_purge_hook}[args.cmd](args)
     except (Fail, subprocess.SubprocessError, OSError, KeyError, ValueError, safefs.SafeFsError) as e:
         print(f"havora-archive: {e}", file=sys.stderr)
