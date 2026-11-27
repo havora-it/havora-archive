@@ -11,8 +11,20 @@ X-Piler-Envelope-To vor die Mail (process_rcpt_to_addresses). Davor zwei
 eigene Kopfzeilen: das Token (security_header von piler) und
 X-Havora-Journal mit Absender, Zeit, Client und Herkunft.
 
-Nimmt piler die Mail nicht an, landet sie im Spool (Datei mit fsync) und
-geht später nach; Stalwart erfährt davon nichts. Nur wenn auch der Spool
+Nimmt piler die Mail nicht an oder antwortet nicht binnen DELIVER_TIMEOUT
+Sekunden (Zeitbudget für die ganze Zustellung, nicht je Lesevorgang), landet
+sie im Spool (Datei mit fsync) und geht später nach; Stalwart erfährt davon
+nichts. Der Einlieferer wartet in der DATA-Stufe also höchstens etwa so lange
+auf die Brücke, auch wenn piler hängt (Entscheidung Thorsten 2026-11-27).
+Der Spool überlebt Neustarts: Die Brücke liefert ihn gleich nach dem Start
+und dann alle HAVORA_JOURNAL_RETRY Sekunden nach.
+
+Doppelte Zustellung: Läuft das Zeitbudget ab, nachdem piler die Daten schon
+hatte, aber bevor sein 250 kam, liegt die Mail in piler und im Spool. piler
+erkennt die Nachlieferung an der Message-ID als Duplikat (is_duplicated_message:
+verworfen, Zähler duplicate, Envelope-Empfänger ergänzt), archiviert sie also
+nicht zweimal. Nur Mails ohne Message-ID speichert piler dann doppelt
+(archive_emails_not_having_message_id=1); dabei geht nichts verloren. Nur wenn auch der Spool
 scheitert (Platte voll), antwortet die Brücke mit tempfail: Stalwart weist
 die Mail vorläufig ab (451), der Absender versucht es erneut. So geht keine
 angenommene Mail am Archiv vorbei.
@@ -35,7 +47,8 @@ des Hosts und wäre auch bei hängender Brücke erreichbar).
 
 Umgebung: HAVORA_JOURNAL_LISTEN (systemd bzw. 127.0.0.1:7358), HAVORA_JOURNAL_PILER
 (127.0.0.1:25), HAVORA_JOURNAL_TOKEN (Pflicht), HAVORA_JOURNAL_STATE
-(Verzeichnis für journal.json und spool/), HAVORA_JOURNAL_RETRY (Sekunden).
+(Verzeichnis für journal.json und spool/), HAVORA_JOURNAL_RETRY (Sekunden),
+HAVORA_JOURNAL_TIMEOUT (Zeitbudget je Zustellung in Sekunden, Standard 10).
 Aufruf: journal.py [--check]
 """
 import email.utils
@@ -54,6 +67,22 @@ LISTEN = os.environ.get("HAVORA_JOURNAL_LISTEN", "127.0.0.1:7358")
 PILER = os.environ.get("HAVORA_JOURNAL_PILER", "127.0.0.1:25")
 STATE = Path(os.environ.get("HAVORA_JOURNAL_STATE", "/havora/state"))
 RETRY = int(os.environ.get("HAVORA_JOURNAL_RETRY", "60"))
+# Zeitbudget für eine Zustellung an piler während DATA (Verbindung bis zum
+# 250 nach den Daten), nicht je Lesevorgang: So lange wartet Stalwart und mit
+# ihm der Einlieferer höchstens auf die Brücke, danach geht die Mail in den
+# Spool. 10 s reichen piler-smtp im selben Pod gut (es schreibt die Mail nur
+# in seine Warteschlange); je angefangene DELIVER_BYTES_PER_S kommt eine
+# Sekunde dazu, damit große Mails nicht grundlos im Spool landen. Bewusst kein
+# Feld in der Antwortdatei (technischer Wert, kein Kundenwunsch); die
+# Umgebung übersteuert ihn für Tests und Diagnose.
+DELIVER_TIMEOUT = float(os.environ.get("HAVORA_JOURNAL_TIMEOUT", "10"))
+DELIVER_BYTES_PER_S = 5 * 1024 * 1024
+# Nachlieferung aus dem Spool: Niemand wartet darauf, deshalb großzügiger
+RETRY_TIMEOUT = 120
+# Reste eines abgebrochenen Spool-Schreibens (.<name>.json/.eml, <name>.json
+# ohne .eml) nach so vielen Sekunden entfernen: Stalwart hat für diese Mail
+# kein continue bekommen (Absturz bzw. tempfail), der Absender liefert neu ein
+SPOOL_STALE = 3600
 # piler-smtp nimmt höchstens 128 Empfänger je Transaktion (MAX_RCPT_TO);
 # weitere Transaktionen derselben Mail ergänzt piler beim Duplikat um die
 # Envelope-Empfänger
@@ -111,7 +140,7 @@ def save_stats(**changes):
                     del minutes[old]
             else:
                 stats[key] = value
-        stats["spool"] = len(list(SPOOL.glob("*.eml"))) if SPOOL.is_dir() else 0
+        stats["spool"] = len(spooled())
         tmp = STATE / ".journal.json.tmp"
         tmp.write_text(json.dumps(stats, indent=1))
         os.replace(tmp, STATE / "journal.json")
@@ -149,14 +178,19 @@ def dot_stuff(data):
 
 
 class SmtpError(Exception):
-    pass
+    """Fehler der Zustellung an piler; code: SMTP-Antwort von piler, falls es eine gab."""
+
+    def __init__(self, text, code=None):
+        super().__init__(text)
+        self.code = code
 
 
 def smtp_reply(f):
     lines = []
     while True:
         line = f.readline()
-        if not line:
+        if not line.endswith(b"\n"):
+            # leer bzw. abgeschnitten: Verbindung getrennt (auch durch den Wecker in deliver)
             raise SmtpError("Verbindung zu piler-smtp getrennt")
         lines.append(line.decode("utf-8", "replace").rstrip())
         if line[3:4] != b"-":
@@ -164,32 +198,92 @@ def smtp_reply(f):
     return int(lines[-1][:3]), " ".join(lines)
 
 
-def deliver(envelope, message, token):
-    """Mail an piler-smtp; SmtpError bei jedem Fehler."""
+def budget(payload, base):
+    """Zeitbudget einer Zustellung: base plus 1 s je angefangene DELIVER_BYTES_PER_S."""
+    return base + -(-len(payload) // DELIVER_BYTES_PER_S)
+
+
+def deliver(envelope, message, token, timeout=None):
+    """Mail an piler-smtp; SmtpError bei jedem Fehler.
+
+    timeout: Grundwert des Zeitbudgets (Standard DELIVER_TIMEOUT). Das Budget
+    gilt für die ganze Zustellung: Ein Wecker schließt die Verbindung, sobald
+    es abgelaufen ist, auch wenn piler tröpfchenweise antwortet.
+    """
     host, port = PILER.rsplit(":", 1)
     head = f"X-Havora-Journal-Token: {token}\r\n".encode()
     payload = dot_stuff(head + message)
     rcpts = envelope["rcpt"] or ["unbekannt@journal.havora.invalid"]
-    with socket.create_connection((host, int(port)), timeout=60) as s, s.makefile("rb") as f:
-        def cmd(line, ok):
-            s.sendall(line.encode() + b"\r\n")
+    limit = budget(payload, DELIVER_TIMEOUT if timeout is None else timeout)
+    deadline = time.monotonic() + limit
+    expired = threading.Event()
+    try:
+        s = socket.create_connection((host, int(port)), timeout=limit)
+    except TimeoutError as e:
+        raise SmtpError(f"piler-smtp nimmt die Verbindung nicht binnen {limit:g} s an") from e
+
+    def stop():
+        expired.set()
+        try:
+            s.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    alarm = threading.Timer(max(0.0, deadline - time.monotonic()), stop)
+    alarm.daemon = True
+    alarm.start()
+    try:
+        with s, s.makefile("rb") as f:
+            def cmd(line, ok):
+                s.sendall(line.encode() + b"\r\n")
+                code, text = smtp_reply(f)
+                if code not in ok:
+                    raise SmtpError(f"{line.split(':')[0]}: {text}", code)
             code, text = smtp_reply(f)
-            if code not in ok:
-                raise SmtpError(f"{line.split(':')[0]}: {text}")
-        code, text = smtp_reply(f)
-        if code != 220:
-            raise SmtpError(f"Begrüßung: {text}")
-        cmd("EHLO havora-archive-journal", (250,))
-        for i in range(0, len(rcpts), RCPT_BATCH):
-            cmd(f"MAIL FROM:<{envelope['from']}>", (250,))
-            for rcpt in rcpts[i:i + RCPT_BATCH]:
-                cmd(f"RCPT TO:<{rcpt}>", (250, 251))
-            cmd("DATA", (354,))
-            s.sendall(payload + b".\r\n")
-            code, text = smtp_reply(f)
-            if code != 250:
-                raise SmtpError(f"Ende der Daten: {text}")
-        s.sendall(b"QUIT\r\n")
+            if code != 220:
+                raise SmtpError(f"Begrüßung: {text}", code)
+            cmd("EHLO havora-archive-journal", (250,))
+            for i in range(0, len(rcpts), RCPT_BATCH):
+                cmd(f"MAIL FROM:<{envelope['from']}>", (250,))
+                for rcpt in rcpts[i:i + RCPT_BATCH]:
+                    cmd(f"RCPT TO:<{rcpt}>", (250, 251))
+                cmd("DATA", (354,))
+                s.sendall(payload + b".\r\n")
+                code, text = smtp_reply(f)
+                if code != 250:
+                    raise SmtpError(f"Ende der Daten: {text}", code)
+            try:
+                s.sendall(b"QUIT\r\n")
+            except OSError:
+                pass  # archiviert ist die Mail schon mit dem 250
+    except (OSError, SmtpError) as e:
+        if expired.is_set() or isinstance(e, TimeoutError):
+            raise SmtpError(f"piler-smtp antwortet nicht binnen {limit:g} s") from e
+        raise
+    finally:
+        alarm.cancel()
+
+
+def spooled():
+    """Fertige Mails im Spool, älteste zuerst; ohne Reste mit Punkt (pathlib findet auch die)."""
+    if not SPOOL.is_dir():
+        return []
+    return sorted(p for p in SPOOL.glob("*.eml") if not p.name.startswith("."))
+
+
+def clean_spool(now=None):
+    """Reste abgebrochener Spool-Schreibvorgänge entfernen, die älter als SPOOL_STALE sind."""
+    now = now or time.time()
+    for path in list(SPOOL.iterdir()):
+        orphan = path.suffix == ".json" and not path.with_suffix(".eml").exists()
+        if not (path.name.startswith(".") or orphan):
+            continue
+        try:
+            if now - path.stat().st_mtime > SPOOL_STALE:
+                path.unlink()
+                log(f"Spool: Rest {path.name} entfernt (nie an Stalwart bestätigt)")
+        except OSError as e:
+            log(f"Spool: Rest {path.name}: {e}")
 
 
 def spool(envelope, message):
@@ -237,17 +331,31 @@ def archive(envelope, message, token):
         return True
 
 
-def retry_spool(token):
-    """Spool nachliefern (älteste zuerst); bricht beim ersten Fehler ab."""
+def retry_spool(token, timeout=RETRY_TIMEOUT):
+    """Spool nachliefern (älteste zuerst).
+
+    Ist piler nicht erreichbar bzw. antwortet nicht, bricht der Durchlauf ab
+    (nächster Versuch nach RETRY). Lehnt piler eine einzelne Mail ab (5xx)
+    oder ist ihr Envelope unlesbar, bleibt sie liegen (Status: Spool nicht
+    leer) und die übrigen gehen trotzdem nach.
+    """
     if not SPOOL.is_dir():
         return
-    for eml in sorted(SPOOL.glob("*.eml")):
+    clean_spool()
+    for eml in spooled():
         meta = eml.with_suffix(".json")
         try:
             envelope = json.loads(meta.read_text())
-            deliver(envelope, eml.read_bytes(), token)
-        except (OSError, ValueError, SmtpError) as e:
+            message = eml.read_bytes()
+        except (OSError, ValueError) as e:
+            log(f"FEHLER: Spool: {eml.name} unlesbar ({e}), bleibt liegen")
+            continue
+        try:
+            deliver(envelope, message, token, timeout=timeout)
+        except (OSError, SmtpError) as e:
             log(f"Spool: {eml.name} noch nicht archiviert ({e})")
+            if getattr(e, "code", None) and e.code >= 500:
+                continue
             return
         eml.unlink()
         meta.unlink(missing_ok=True)
