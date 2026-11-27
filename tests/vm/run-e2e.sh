@@ -17,7 +17,8 @@
 # sichtbar); keine lokale Anmeldung, gefälschter Remote-User wirkungslos,
 # Ports nur für die vorgesehenen Dienstnutzer; Löschen vor Ablauf nicht
 # möglich (piler, WebUI, pilerpurge, Frist verkürzen); Integritätsprüfung
-# erkennt ein geändertes Bit; Kennzahlen (stats); Export (Z3); Spool bei ausgefallenem piler,
+# erkennt ein geändertes Bit; Kennzahlen (stats); Export (Z3); Spool bei ausgefallenem piler
+# und bei hängendem piler (Freezer: Einlieferung über 587 unter 15 s, Zeitbudget der Brücke),
 # Socket-Aktivierung (Neustart der Brücke ohne 451), 451 und CRIT ohne
 # Socket, danach WARN (Milter-Fehler bei Stalwart); purge verweigert
 # (Aufbewahrungspflicht); fehlender Journal-Milter: CRIT, havora apply stellt
@@ -190,6 +191,7 @@ check "Frist 11 Jahre: apply, Schema-Container erneuert Trigger, Frist der Mails
 
 echo "== Ausfälle"
 check "piler gestoppt: Spool, WARN, Nachlieferung" ae spool
+check "piler angehalten: Einlieferung 587 unter 15 s, Spool, nach dem Fortsetzen im Archiv" ae piler-hang
 check "Socket-Aktivierung: Brücke gestoppt bzw. im Neustart, Stalwart nimmt an" ae journal-restart
 check "Socket und Brücke gestoppt: Stalwart 451, CRIT; danach WARN (Milter-Fehler)" ae journal-down
 check "Angenommen gegen übergeben: Archiv OK (alle angenommenen Mails übergeben), Mail Eingang OK" ae intake-ok

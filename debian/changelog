@@ -1,3 +1,29 @@
+havora-archive (0.12.0) unstable; urgency=medium
+
+  * Journal-Brücke (Entscheidung Thorsten 2026-11-27): Zeitbudget von 10 s
+    für die ganze Zustellung an piler-smtp (plus 1 s je angefangene 5 MB)
+    statt 60 s je Lesevorgang. Hängt piler, geht die Mail danach sofort in
+    den Spool; der Einlieferer wartet in der DATA-Stufe nicht mehr bis zu
+    einer Minute und länger (Stalwart bricht den Milter sonst nach seinem
+    eigenen Timeout mit 451 ab). Übersteuerbar mit HAVORA_JOURNAL_TIMEOUT,
+    kein Feld in der Antwortdatei. Nachlieferung aus dem Spool mit 120 s.
+  * Doppelte Zustellung bei abgelaufenem Budget nach den Daten: piler
+    verwirft die Nachlieferung an der Message-ID als Duplikat und ergänzt
+    die Envelope-Empfänger; nur Mails ohne Message-ID liegen dann doppelt im
+    Archiv (beschrieben in journal.py).
+  * Spool: Reste abgebrochener Schreibvorgänge (.<name>.eml, .json ohne
+    .eml) zählen nicht mehr mit und blockieren die Nachlieferung nicht mehr
+    (pathlib.glob fand auch Punktdateien; ein Rest nach einem Absturz hielt
+    den Spool bisher dauerhaft an). Sie werden nach 1 h entfernt. Lehnt
+    piler eine einzelne Mail ab (5xx) oder ist ihr Envelope unlesbar, gehen
+    die übrigen trotzdem nach.
+  * Tests: piler-Stub hängt (vor der Begrüßung, nach den Daten,
+    tröpfchenweise), antwortet langsam bzw. lehnt ab; Spool über einen
+    Neustart. E2E: piler angehalten (systemctl freeze), Einlieferung über
+    587 unter 15 s, nach dem Fortsetzen im Archiv.
+
+ -- Thorsten Spille <thorsten.spille@gmail.com>  Fri, 27 Nov 2026 12:00:00 +0100
+
 havora-archive (0.11.0) unstable; urgency=medium
 
   * havora-archive ack (havora archive ack, Entscheidung Thorsten

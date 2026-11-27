@@ -3,7 +3,9 @@
 Prüft: Mail unverändert (Bytes, 8 Bit, Punkt am Zeilenanfang), Envelope
 samt Bcc, Token als erste Kopfzeile, Rekonstruktion, wenn der Body keine
 Kopfzeilen enthält, Spool bei Ausfall und Nachlieferung, tempfail nur
-wenn auch der Spool scheitert, Stapel bei vielen Empfängern.
+wenn auch der Spool scheitert, Stapel bei vielen Empfängern, Zeitbudget je
+Zustellung bei hängendem, langsamem bzw. ablehnendem piler, Spool über
+einen Neustart und Reste abgebrochener Spool-Schreibvorgänge.
 """
 import importlib.util
 import json
@@ -27,14 +29,39 @@ RAW = (b"From: Anna <anna@muster.de>\r\nTo: Bert <bert@muster.de>\r\nSubject: Gr
 
 
 class Sink(socketserver.StreamRequestHandler):
-    """Minimaler SMTP-Server wie piler-smtp: nimmt alles an, merkt Envelope und Daten."""
+    """Minimaler SMTP-Server wie piler-smtp: nimmt alles an, merkt Envelope und Daten.
+
+    mode: ok; hang (Begrüßung bleibt aus); hang-data (Daten angenommen, 250
+    bleibt aus); trickle (Begrüßung byteweise, langsamer als das Budget);
+    slow (jede Antwort mit delay s Verzögerung); reject (554 nach den Daten).
+    """
     received = []
     fail = False
+    mode = "ok"
+    delay = 0.0
+    release = threading.Event()
+
+    def hold(self):
+        Sink.release.wait(30)
 
     def handle(self):
         if Sink.fail:
             return
-        w = self.wfile.write
+        if Sink.mode == "hang":
+            return self.hold()
+        if Sink.mode == "trickle":
+            for byte in b"220 sink und noch viel mehr Text\r\n":
+                self.wfile.write(bytes([byte]))
+                self.wfile.flush()
+                if Sink.release.wait(0.3):
+                    return
+            return
+        out = self.wfile.write
+
+        def w(data):
+            if Sink.mode == "slow":
+                time.sleep(Sink.delay)
+            out(data)
         w(b"220 sink\r\n")
         mail, rcpts = None, []
         while True:
@@ -60,7 +87,12 @@ class Sink(socketserver.StreamRequestHandler):
                     if part.startswith(b".."):
                         part = part[1:]
                     data += part
+                if Sink.mode == "reject":
+                    w(b"554 abgelehnt\r\n")
+                    continue
                 Sink.received.append((mail, list(rcpts), bytes(data)))
+                if Sink.mode == "hang-data":
+                    return self.hold()
                 w(b"250 stored\r\n")
             elif cmd == b"QUIT":
                 w(b"221 bye\r\n")
@@ -71,7 +103,8 @@ class Sink(socketserver.StreamRequestHandler):
 
 @pytest.fixture
 def bridge(tmp_path, monkeypatch):
-    Sink.received, Sink.fail = [], False
+    Sink.received, Sink.fail, Sink.mode, Sink.delay = [], False, "ok", 0.0
+    Sink.release = threading.Event()
     sink = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Sink)
     sink.daemon_threads = True
     threading.Thread(target=sink.serve_forever, daemon=True).start()
@@ -85,6 +118,7 @@ def bridge(tmp_path, monkeypatch):
     server = journal.Server(("127.0.0.1", 0), journal.Milter)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield journal, ("127.0.0.1", server.server_address[1])
+    Sink.release.set()
     server.shutdown()
     sink.shutdown()
 
@@ -179,6 +213,128 @@ def test_tempfail_only_if_spool_fails(bridge):
     (journal.STATE / "spool").write_text("keine Verzeichnis")
     assert milter_client.send_mail(addr, "a@muster.de", ["b@muster.de"], RAW) == b"t"
     assert json.loads((journal.STATE / "journal.json").read_text())["failed"] == 1
+
+
+def stats_of(journal):
+    return json.loads((journal.STATE / "journal.json").read_text())
+
+
+@pytest.mark.parametrize("mode", ["hang", "hang-data", "trickle"])
+def test_hanging_piler_goes_to_spool_within_budget(bridge, monkeypatch, mode):
+    """Hängt piler (vor der Begrüßung, nach den Daten, tröpfchenweise): continue nach dem Budget, Mail im Spool."""
+    journal, addr = bridge
+    monkeypatch.setattr(journal, "DELIVER_TIMEOUT", 1.0)
+    Sink.mode = mode
+    start = time.monotonic()
+    assert milter_client.send_mail(addr, "a@muster.de", ["b@muster.de"], RAW) == b"c"
+    took = time.monotonic() - start
+    # Budget 1 s plus 1 s für die angefangenen 5 MB
+    assert 1.0 <= took < 3.5, took
+    assert len(journal.spooled()) == 1
+    stats = stats_of(journal)
+    assert stats["spooled"] == 1 and stats["spool"] == 1 and stats["archived"] == 0
+    assert "antwortet nicht binnen 2 s" in stats["last_error_text"]
+    # piler wieder da: Nachlieferung, die Mail kommt (bei hang-data ein zweites Mal, piler verwirft das Duplikat)
+    Sink.release.set()
+    Sink.mode = "ok"
+    journal.retry_spool("tok-123")
+    assert journal.spooled() == [] and stats_of(journal)["archived"] == 1
+    assert stripped(Sink.received[-1][2])[1] == RAW
+    assert len(Sink.received) == (2 if mode == "hang-data" else 1)
+
+
+def test_slow_piler_within_budget_is_archived(bridge, monkeypatch):
+    journal, addr = bridge
+    monkeypatch.setattr(journal, "DELIVER_TIMEOUT", 3.0)
+    Sink.mode, Sink.delay = "slow", 0.2
+    assert milter_client.send_mail(addr, "a@muster.de", ["b@muster.de"], RAW) == b"c"
+    assert len(Sink.received) == 1 and journal.spooled() == []
+    assert stats_of(journal)["archived"] == 1
+
+
+def test_budget_grows_with_size(bridge):
+    journal, _ = bridge
+    assert journal.budget(b"x", 10) == 11
+    assert journal.budget(b"x" * (20 * 1024 * 1024), 10) == 14
+    assert journal.DELIVER_TIMEOUT == 10
+
+
+def test_rejecting_piler_spool_keeps_others_moving(bridge):
+    """554 von piler: Mail im Spool; beim Nachliefern bleibt eine abgelehnte liegen, die nächste geht durch."""
+    journal, addr = bridge
+    Sink.mode = "reject"
+    assert milter_client.send_mail(addr, "a@muster.de", ["b@muster.de"], RAW) == b"c"
+    assert milter_client.send_mail(addr, "a@muster.de", ["c@muster.de"], RAW) == b"c"
+    assert len(journal.spooled()) == 2
+    assert "554" in stats_of(journal)["last_error_text"]
+    # nur die erste lehnt piler weiter ab
+    real = journal.deliver
+
+    def picky(envelope, message, token, timeout=None):
+        if envelope["rcpt"] == ["b@muster.de"]:
+            raise journal.SmtpError("Ende der Daten: 554 abgelehnt", 554)
+        return real(envelope, message, token, timeout)
+    Sink.mode = "ok"
+    journal.deliver = picky
+    journal.retry_spool("tok-123")
+    (left,) = journal.spooled()
+    assert json.loads(left.with_suffix(".json").read_text())["rcpt"] == ["b@muster.de"]
+    assert [r for _, r, _ in Sink.received] == [["<c@muster.de>"]]
+
+
+def test_unreachable_piler_stops_retry_round(bridge, monkeypatch):
+    journal, addr = bridge
+    Sink.fail = True
+    for rcpt in ("b@muster.de", "c@muster.de"):
+        assert milter_client.send_mail(addr, "a@muster.de", [rcpt], RAW) == b"c"
+    calls = []
+    real = journal.deliver
+
+    def counting(*args, **kwargs):
+        calls.append(args[0]["rcpt"])
+        return real(*args, **kwargs)
+    monkeypatch.setattr(journal, "deliver", counting)
+    journal.retry_spool("tok-123")
+    assert len(calls) == 1 and len(journal.spooled()) == 2
+
+
+def test_spool_survives_restart(bridge):
+    """Spool nach einem Neustart: eine neue Brücke findet ihn auf der Platte und liefert nach."""
+    journal, addr = bridge
+    Sink.fail = True
+    assert milter_client.send_mail(addr, "a@muster.de", ["b@muster.de"], RAW) == b"c"
+    assert len(journal.spooled()) == 1
+    Sink.fail = False
+    # neue Instanz des Moduls wie nach einem Neustart des Containers
+    spec = importlib.util.spec_from_file_location("journal2", HERE.parent / "module" / "container" / "journal.py")
+    fresh = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fresh)
+    # wie der erste Durchlauf des Nachliefer-Fadens gleich nach dem Start (retry_loop)
+    fresh.retry_spool("tok-123")
+    assert fresh.spooled() == [] and len(Sink.received) == 1
+    assert stats_of(fresh)["archived"] == 1
+
+
+def test_spool_leftovers_ignored_and_cleaned(bridge):
+    """Reste abgebrochener Schreibvorgänge (Punktdateien, .json ohne .eml) blockieren nichts und verschwinden."""
+    journal, addr = bridge
+    spool = journal.STATE / "spool"
+    spool.mkdir()
+    (spool / ".20261127T000000-aa.eml").write_bytes(b"halb")
+    (spool / ".20261127T000000-bb.json").write_text("{")
+    (spool / "20261127T000000-cc.json").write_text("{}")
+    fresh = spool / ".20261127T000001-dd.eml"
+    fresh.write_bytes(b"wird gerade geschrieben")
+    old = time.time() - journal.SPOOL_STALE - 10
+    for name in (".20261127T000000-aa.eml", ".20261127T000000-bb.json", "20261127T000000-cc.json"):
+        os.utime(spool / name, (old, old))
+    Sink.fail = True
+    assert milter_client.send_mail(addr, "a@muster.de", ["b@muster.de"], RAW) == b"c"
+    assert stats_of(journal)["spool"] == 1, "Punktdateien zählen nicht"
+    Sink.fail = False
+    journal.retry_spool("tok-123")
+    assert len(Sink.received) == 1 and journal.spooled() == []
+    assert sorted(p.name for p in spool.iterdir()) == [fresh.name], "nur der frische Rest bleibt"
 
 
 def test_check_and_missing_token(bridge, monkeypatch):
