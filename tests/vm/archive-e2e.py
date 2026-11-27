@@ -788,6 +788,36 @@ def step_spool():
     print("OK nach dem Start von piler nachgeliefert, Spool leer")
 
 
+def step_piler_hang():
+    """piler angehalten (Freezer, wie ein hängender Prozess): Einlieferung über 587 in unter 15 s, Spool, nachgeliefert."""
+    ctl = ["systemctl", "--user", "-M", "hv-archive@"]
+    subprocess.run([*ctl, "freeze", "havora-archive-piler.service"], check=True)
+    try:
+        frozen = subprocess.run([*ctl, "show", "-P", "FreezerState", "havora-archive-piler.service"],
+                                capture_output=True, text=True).stdout.strip()
+        if frozen != "frozen":
+            fail(f"piler nicht angehalten (FreezerState {frozen})")
+        start = time.monotonic()
+        step_send_one("haenger", "e2e-anna", f"e2e-bert@{domain()}")
+        took = time.monotonic() - start
+        print(f"MESSUNG Einlieferung 587 bei angehaltenem piler: {took:.1f} s")
+        if took >= 15:
+            fail(f"Einlieferung dauerte {took:.1f} s (Zeitbudget der Brücke 10 s)")
+        journal = json.loads(Path("/srv/hv/archive/state/journal.json").read_text())
+        if journal.get("spool") != 1 or "binnen" not in (journal.get("last_error_text") or ""):
+            fail(f"Spool nach Zeitüberschreitung: {journal}")
+        print(f"OK piler angehalten: Stalwart nimmt nach {took:.1f} s an, Mail im Spool ({journal['last_error_text']})")
+    finally:
+        subprocess.run([*ctl, "thaw", "havora-archive-piler.service"], check=True)
+    step_wait("haenger")
+    deadline = time.time() + 120
+    while json.loads(Path("/srv/hv/archive/state/journal.json").read_text()).get("spool"):
+        if time.time() > deadline:
+            fail("Spool nach der Nachlieferung nicht leer")
+        time.sleep(5)
+    print("OK nach dem Fortsetzen von piler nachgeliefert, Spool leer")
+
+
 def journal_status():
     status = subprocess.run(["/usr/share/havora/modules/archive/bin/status"], capture_output=True, text=True).stdout
     found = re.search(r'^(\d) "Archiv Journal" (.*)$', status, re.M)
@@ -1088,7 +1118,7 @@ def main():
              "local-login": step_local_login_denied, "ports": step_ports,
              "forged-remote-user": step_forged_remote_user, "delete-denied": step_delete_denied,
              "webui-delete": lambda: step_webui_delete_denied(*args), "tamper": step_tamper,
-             "export": step_export, "spool": step_spool, "journal-down": step_journal_down,
+             "export": step_export, "spool": step_spool, "piler-hang": step_piler_hang, "journal-down": step_journal_down,
              "journal-restart": step_journal_restart, "count": step_count, "stats": step_stats,
              "retention": step_retention, "runtime-rights": step_runtime_rights,
              "retention-change": lambda: step_retention_change(*args), "snapshot": step_snapshot, "restore": step_restore,
