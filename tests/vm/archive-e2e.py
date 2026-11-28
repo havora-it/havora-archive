@@ -789,8 +789,13 @@ def step_spool():
 
 
 def step_piler_hang():
-    """piler angehalten (Freezer, wie ein hängender Prozess): Einlieferung über 587 in unter 15 s, Spool, nachgeliefert."""
+    """piler angehalten (Freezer, wie ein hängender Prozess): Einlieferung über 587 in unter 15 s, Spool, nachgeliefert.
+
+    Kurzschluss: Nur die erste Mail wartet das Zeitbudget ab, die folgenden gehen sofort in den Spool.
+    """
     ctl = ["systemctl", "--user", "-M", "hv-archive@"]
+    journal_json = Path("/srv/hv/archive/state/journal.json")
+    followers = ["haenger2", "haenger3", "haenger4"]
     subprocess.run([*ctl, "freeze", "havora-archive-piler.service"], check=True)
     try:
         frozen = subprocess.run([*ctl, "show", "-P", "FreezerState", "havora-archive-piler.service"],
@@ -803,19 +808,41 @@ def step_piler_hang():
         print(f"MESSUNG Einlieferung 587 bei angehaltenem piler: {took:.1f} s")
         if took >= 15:
             fail(f"Einlieferung dauerte {took:.1f} s (Zeitbudget der Brücke 10 s)")
-        journal = json.loads(Path("/srv/hv/archive/state/journal.json").read_text())
+        journal = json.loads(journal_json.read_text())
         if journal.get("spool") != 1 or "binnen" not in (journal.get("last_error_text") or ""):
             fail(f"Spool nach Zeitüberschreitung: {journal}")
-        print(f"OK piler angehalten: Stalwart nimmt nach {took:.1f} s an, Mail im Spool ({journal['last_error_text']})")
+        if journal.get("breaker") != "open":
+            fail(f"Kurzschluss nach Zeitüberschreitung nicht offen: {journal}")
+        print(f"OK piler angehalten: Stalwart nimmt nach {took:.1f} s an, Mail im Spool ({journal['last_error_text']}), "
+              "Kurzschluss offen")
+        times = []
+        for kind in followers:
+            start = time.monotonic()
+            step_send_one(kind, "e2e-anna", f"e2e-bert@{domain()}")
+            times.append(time.monotonic() - start)
+        print("MESSUNG Einlieferung 587 bei offenem Kurzschluss: " + ", ".join(f"{t:.1f} s" for t in times))
+        if max(times) >= 5:
+            fail(f"Folgemails warteten trotz Kurzschluss: {times}")
+        journal = json.loads(journal_json.read_text())
+        if journal.get("spool") != 1 + len(followers) or journal.get("breaker_direct", 0) < len(followers):
+            fail(f"Folgemails nicht direkt im Spool: {journal}")
+        state_, text = journal_status()
+        if state_ != 1 or "Kurzschluss offen" not in text:
+            fail(f"Status zeigt den Kurzschluss nicht: {state_} {text}")
+        print(f"OK Kurzschluss: {len(followers)} Folgemails ohne Wartezeit im Spool (höchstens {max(times):.1f} s), "
+              f"Status WARN ({text[:80]})")
     finally:
         subprocess.run([*ctl, "thaw", "havora-archive-piler.service"], check=True)
-    step_wait("haenger")
-    deadline = time.time() + 120
-    while json.loads(Path("/srv/hv/archive/state/journal.json").read_text()).get("spool"):
+    step_wait("haenger", *followers)
+    deadline = time.time() + 180
+    while True:
+        journal = json.loads(journal_json.read_text())
+        if not journal.get("spool") and journal.get("breaker") == "closed":
+            break
         if time.time() > deadline:
-            fail("Spool nach der Nachlieferung nicht leer")
+            fail(f"Spool nach der Nachlieferung nicht leer bzw. Kurzschluss nicht zu: {journal}")
         time.sleep(5)
-    print("OK nach dem Fortsetzen von piler nachgeliefert, Spool leer")
+    print("OK nach dem Fortsetzen von piler nachgeliefert, Spool leer, Kurzschluss zu")
 
 
 def journal_status():

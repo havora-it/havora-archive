@@ -344,8 +344,12 @@ def main():
              "(Journal-Brücke bzw. Virenscan nicht erreichbar oder zu langsam; Mails wurden vorläufig "
              "abgewiesen): journalctl -t stalwart -g milter", metrics)
     elif spool:
+        shortcut = ""
+        if journal.get("breaker") in ("open", "half-open"):
+            # Kurzschluss: neue Mails gehen ohne Wartezeit direkt in den Spool
+            shortcut = "; Kurzschluss offen, neue Mails gehen direkt in den Spool"
         line(WARN, "Archiv Journal", f"{spool} Mails im Spool (piler nimmt nicht an: "
-             f"{journal.get('last_error_text')}), werden nachgeliefert", metrics)
+             f"{journal.get('last_error_text')}), werden nachgeliefert{shortcut}", metrics)
     else:
         line(OK, "Archiv Journal", f"nimmt an, {journal.get('archived', 0)} Mails archiviert seit Einrichtung"
              + (f", letzte vor {ago(journal['last_archived'])}" if journal.get("last_archived") else ""), metrics)
