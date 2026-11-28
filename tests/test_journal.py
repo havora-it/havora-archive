@@ -5,7 +5,8 @@ samt Bcc, Token als erste Kopfzeile, Rekonstruktion, wenn der Body keine
 Kopfzeilen enthält, Spool bei Ausfall und Nachlieferung, tempfail nur
 wenn auch der Spool scheitert, Stapel bei vielen Empfängern, Zeitbudget je
 Zustellung bei hängendem, langsamem bzw. ablehnendem piler, Spool über
-einen Neustart und Reste abgebrochener Spool-Schreibvorgänge.
+einen Neustart, Reste abgebrochener Spool-Schreibvorgänge und Kurzschluss
+nach einer Zeitüberschreitung (offen, Probe, zu).
 """
 import importlib.util
 import json
@@ -391,3 +392,104 @@ def test_systemd_required_without_socket(bridge, monkeypatch):
     monkeypatch.setenv("HAVORA_JOURNAL_TOKEN", "x")
     monkeypatch.setattr(sys, "argv", ["journal.py"])
     assert journal.main() == 2
+
+
+def test_breaker_after_timeout_spools_directly_then_probes(bridge, monkeypatch):
+    """Kurzschluss: Nach einer Zeitüberschreitung wartet nur die erste Mail, die folgenden gehen sofort in den Spool;
+    nach Ablauf versucht genau eine Mail die Zustellung (Probe), gelingt sie, ist der Kurzschluss zu."""
+    journal, addr = bridge
+    monkeypatch.setattr(journal, "DELIVER_TIMEOUT", 1.0)
+    journal.breaker.hold = 2.0
+    Sink.mode = "hang"
+    start = time.monotonic()
+    assert milter_client.send_mail(addr, "a@muster.de", ["b@muster.de"], RAW) == b"c"
+    assert time.monotonic() - start >= 1.0
+    stats = stats_of(journal)
+    assert stats["breaker"] == "open" and stats["breaker_trips"] == 1 and stats["breaker_until"]
+    for rcpt in ("c@muster.de", "d@muster.de", "e@muster.de"):
+        start = time.monotonic()
+        assert milter_client.send_mail(addr, "a@muster.de", [rcpt], RAW) == b"c"
+        assert time.monotonic() - start < 0.5
+    stats = stats_of(journal)
+    assert len(journal.spooled()) == 4 and stats["spooled"] == 4 and stats["breaker_direct"] == 3
+    # Ursache bleibt sichtbar, nicht der Kurzschluss
+    assert "antwortet nicht binnen" in stats["last_error_text"]
+    assert stats["received"] == 4
+    # piler wieder da, Kurzschluss abgelaufen: Probe gelingt, danach zu
+    Sink.release.set()
+    Sink.mode = "ok"
+    breaker = journal.breaker
+    monkeypatch.setattr(breaker, "until", time.monotonic() - 0.1)
+    assert milter_client.send_mail(addr, "a@muster.de", ["f@muster.de"], RAW) == b"c"
+    stats = stats_of(journal)
+    assert stats["breaker"] == "closed" and stats["breaker_until"] is None and stats["archived"] == 1
+    assert [r for _, r, _ in Sink.received] == [["<f@muster.de>"]]
+
+
+def test_breaker_probe_timeout_reopens(bridge, monkeypatch):
+    journal, addr = bridge
+    monkeypatch.setattr(journal, "DELIVER_TIMEOUT", 1.0)
+    journal.breaker.hold = 30.0
+    Sink.mode = "hang"
+    assert milter_client.send_mail(addr, "a@muster.de", ["b@muster.de"], RAW) == b"c"
+    monkeypatch.setattr(journal.breaker, "until", time.monotonic() - 0.1)
+    start = time.monotonic()
+    assert milter_client.send_mail(addr, "a@muster.de", ["c@muster.de"], RAW) == b"c"
+    # die Probe wartet das Budget ab
+    assert time.monotonic() - start >= 1.0
+    stats = stats_of(journal)
+    assert stats["breaker"] == "open" and stats["breaker_trips"] == 1
+    assert journal.breaker.remaining() > 25
+    start = time.monotonic()
+    assert milter_client.send_mail(addr, "a@muster.de", ["d@muster.de"], RAW) == b"c"
+    assert time.monotonic() - start < 0.5
+
+
+def test_breaker_single_probe_while_half_open():
+    """Halb offen: nur ein Aufrufer bekommt die Probe, die anderen gehen in den Spool."""
+    spec = importlib.util.spec_from_file_location("journal3", HERE.parent / "module" / "container" / "journal.py")
+    journal = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(journal)
+    b = journal.Breaker(10)
+    assert b.admit(0) == "deliver"
+    assert b.result(True, now=0) == "opened"
+    assert b.admit(5) == "spool"
+    assert b.admit(10) == "probe" and b.state == "half-open"
+    assert b.admit(10.1) == "spool"
+    assert b.result(False, now=11) == "closed" and b.admit(11) == "deliver"
+    assert b.result(False, now=12) is None
+    off = journal.Breaker(0)
+    assert off.result(True, now=0) is None and off.admit(0) == "deliver"
+
+
+def test_breaker_closed_by_successful_retry(bridge, monkeypatch):
+    journal, addr = bridge
+    monkeypatch.setattr(journal, "DELIVER_TIMEOUT", 1.0)
+    journal.breaker.hold = 300.0
+    Sink.mode = "hang"
+    assert milter_client.send_mail(addr, "a@muster.de", ["b@muster.de"], RAW) == b"c"
+    assert stats_of(journal)["breaker"] == "open"
+    Sink.release.set()
+    Sink.mode = "ok"
+    journal.retry_spool("tok-123")
+    assert stats_of(journal)["breaker"] == "closed" and journal.spooled() == []
+    start = time.monotonic()
+    assert milter_client.send_mail(addr, "a@muster.de", ["c@muster.de"], RAW) == b"c"
+    assert len(Sink.received) == 2 and time.monotonic() - start < 0.5
+
+
+def test_breaker_not_opened_by_rejects_or_refused(bridge):
+    journal, addr = bridge
+    Sink.fail = True
+    assert milter_client.send_mail(addr, "a@muster.de", ["b@muster.de"], RAW) == b"c"
+    Sink.fail, Sink.mode = False, "reject"
+    assert milter_client.send_mail(addr, "a@muster.de", ["c@muster.de"], RAW) == b"c"
+    assert stats_of(journal)["breaker"] == "closed" and journal.breaker.state == "closed"
+
+
+def test_breaker_default_and_env(monkeypatch):
+    monkeypatch.setenv("HAVORA_JOURNAL_BREAKER", "15")
+    spec = importlib.util.spec_from_file_location("journal4", HERE.parent / "module" / "container" / "journal.py")
+    journal = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(journal)
+    assert journal.BREAKER_HOLD == 15 and journal.breaker.hold == 15

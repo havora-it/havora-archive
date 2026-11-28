@@ -16,6 +16,16 @@ Sekunden (Zeitbudget für die ganze Zustellung, nicht je Lesevorgang), landet
 sie im Spool (Datei mit fsync) und geht später nach; Stalwart erfährt davon
 nichts. Der Einlieferer wartet in der DATA-Stufe also höchstens etwa so lange
 auf die Brücke, auch wenn piler hängt (Entscheidung Thorsten 2026-11-27).
+Kurzschluss (Entscheidung Thorsten 2026-11-28): Nach einer
+Zeitüberschreitung bei piler gehen neue Mails HAVORA_JOURNAL_BREAKER
+Sekunden (Standard 60) direkt in den Spool, ohne das Zeitbudget abzuwarten
+(offen). Danach versucht genau eine Mail die Zustellung (halb offen, Probe);
+alle anderen gehen solange weiter in den Spool. Gelingt die Probe oder
+liefert die Nachlieferung erfolgreich, ist der Kurzschluss wieder zu; läuft
+die Probe ab, bleibt er für dieselbe Dauer offen. Nur Zeitüberschreitungen
+öffnen ihn: Lehnt piler ab bzw. ist nicht erreichbar, kommt die Antwort
+sofort, niemand wartet. Zustand in journal.json (breaker, breaker_until,
+breaker_trips, breaker_direct) und im Log; 0 schaltet ihn ab.
 Der Spool überlebt Neustarts: Die Brücke liefert ihn gleich nach dem Start
 und dann alle HAVORA_JOURNAL_RETRY Sekunden nach.
 
@@ -48,7 +58,9 @@ des Hosts und wäre auch bei hängender Brücke erreichbar).
 Umgebung: HAVORA_JOURNAL_LISTEN (systemd bzw. 127.0.0.1:7358), HAVORA_JOURNAL_PILER
 (127.0.0.1:25), HAVORA_JOURNAL_TOKEN (Pflicht), HAVORA_JOURNAL_STATE
 (Verzeichnis für journal.json und spool/), HAVORA_JOURNAL_RETRY (Sekunden),
-HAVORA_JOURNAL_TIMEOUT (Zeitbudget je Zustellung in Sekunden, Standard 10).
+HAVORA_JOURNAL_TIMEOUT (Zeitbudget je Zustellung in Sekunden, Standard 10),
+HAVORA_JOURNAL_BREAKER (Sekunden Kurzschluss nach einer Zeitüberschreitung,
+Standard 60, 0 = aus).
 Aufruf: journal.py [--check]
 """
 import email.utils
@@ -77,6 +89,9 @@ RETRY = int(os.environ.get("HAVORA_JOURNAL_RETRY", "60"))
 # Umgebung übersteuert ihn für Tests und Diagnose.
 DELIVER_TIMEOUT = float(os.environ.get("HAVORA_JOURNAL_TIMEOUT", "10"))
 DELIVER_BYTES_PER_S = 5 * 1024 * 1024
+# Kurzschluss nach einer Zeitüberschreitung (siehe oben); technischer Wert
+# wie DELIVER_TIMEOUT, kein Feld in der Antwortdatei
+BREAKER_HOLD = float(os.environ.get("HAVORA_JOURNAL_BREAKER", "60"))
 # Nachlieferung aus dem Spool: Niemand wartet darauf, deshalb großzügiger
 RETRY_TIMEOUT = 120
 # Reste eines abgebrochenen Spool-Schreibens (.<name>.json/.eml, <name>.json
@@ -119,7 +134,8 @@ def load_stats():
 # zählen getrennt (received_system), der Vergleich nimmt sie immer aus
 stats = {"archived": 0, "spooled": 0, "failed": 0, "last_archived": None, "last_error": None,
          "last_error_text": None, "started": None, "received": 0, "received_since": None,
-         "received_minutes": {}, "last_received": None, "received_system": 0}
+         "received_minutes": {}, "last_received": None, "received_system": 0,
+         "breaker": "closed", "breaker_until": None, "breaker_trips": 0, "breaker_direct": 0}
 RECEIVED_KEEP = 49 * 3600
 SYSTEM_ACCOUNT = "havora-smtp-"
 
@@ -127,7 +143,7 @@ SYSTEM_ACCOUNT = "havora-smtp-"
 def save_stats(**changes):
     with lock:
         for key, value in changes.items():
-            if key in ("archived", "spooled", "failed", "received_system"):
+            if key in ("archived", "spooled", "failed", "received_system", "breaker_trips", "breaker_direct"):
                 stats[key] = stats.get(key, 0) + value
             elif key == "received":
                 # value: Zeitpunkt der Übergabe
@@ -180,9 +196,11 @@ def dot_stuff(data):
 class SmtpError(Exception):
     """Fehler der Zustellung an piler; code: SMTP-Antwort von piler, falls es eine gab."""
 
-    def __init__(self, text, code=None):
+    def __init__(self, text, code=None, timeout=False):
         super().__init__(text)
         self.code = code
+        # Zeitüberschreitung (Zeitbudget abgelaufen): öffnet den Kurzschluss
+        self.timeout = timeout
 
 
 def smtp_reply(f):
@@ -220,7 +238,7 @@ def deliver(envelope, message, token, timeout=None):
     try:
         s = socket.create_connection((host, int(port)), timeout=limit)
     except TimeoutError as e:
-        raise SmtpError(f"piler-smtp nimmt die Verbindung nicht binnen {limit:g} s an") from e
+        raise SmtpError(f"piler-smtp nimmt die Verbindung nicht binnen {limit:g} s an", timeout=True) from e
 
     def stop():
         expired.set()
@@ -258,10 +276,71 @@ def deliver(envelope, message, token, timeout=None):
                 pass  # archiviert ist die Mail schon mit dem 250
     except (OSError, SmtpError) as e:
         if expired.is_set() or isinstance(e, TimeoutError):
-            raise SmtpError(f"piler-smtp antwortet nicht binnen {limit:g} s") from e
+            raise SmtpError(f"piler-smtp antwortet nicht binnen {limit:g} s", timeout=True) from e
         raise
     finally:
         alarm.cancel()
+
+
+class Breaker:
+    """Kurzschluss vor piler: closed (zustellen), open (direkt in den Spool), half-open (eine Probe).
+
+    hold: Sekunden offen nach einer Zeitüberschreitung; 0 schaltet ab.
+    """
+
+    def __init__(self, hold):
+        self.hold = hold
+        self.state = "closed"
+        self.until = 0.0
+        self.probing = False
+        self.lock = threading.Lock()
+
+    def admit(self, now=None):
+        """'deliver' (zu), 'probe' (die eine Probe im halb offenen Zustand) oder 'spool'."""
+        now = time.monotonic() if now is None else now
+        with self.lock:
+            if self.state == "closed":
+                return "deliver"
+            if self.state == "open" and now >= self.until:
+                self.state = "half-open"
+            if self.state == "half-open" and not self.probing:
+                self.probing = True
+                return "probe"
+            return "spool"
+
+    def result(self, timed_out, now=None):
+        """Ausgang einer Zustellung melden; gibt den Wechsel zurück ('opened', 'reopened', 'closed') oder None."""
+        now = time.monotonic() if now is None else now
+        with self.lock:
+            was = self.state
+            self.probing = False
+            if timed_out and self.hold > 0:
+                self.state, self.until = "open", now + self.hold
+                return "opened" if was == "closed" else "reopened"
+            if timed_out:
+                return None
+            self.state = "closed"
+            return "closed" if was != "closed" else None
+
+    def remaining(self, now=None):
+        now = time.monotonic() if now is None else now
+        return max(0.0, self.until - now)
+
+
+breaker = Breaker(BREAKER_HOLD)
+
+
+def report(timed_out):
+    """Ausgang einer Zustellung an den Kurzschluss; Wechsel ins Log und nach journal.json."""
+    change = breaker.result(timed_out)
+    if change in ("opened", "reopened"):
+        log(f"Kurzschluss {'offen' if change == 'opened' else 'bleibt offen'}: piler antwortet nicht, "
+            f"neue Mails gehen {breaker.hold:g} s direkt in den Spool")
+        save_stats(breaker="open", breaker_until=time.time() + breaker.hold,
+                   **({"breaker_trips": 1} if change == "opened" else {}))
+    elif change == "closed":
+        log("Kurzschluss zu: piler nimmt wieder an")
+        save_stats(breaker="closed", breaker_until=None)
 
 
 def spooled():
@@ -314,8 +393,21 @@ def counted(envelope, received):
 def archive(envelope, message, token):
     """True: archiviert oder im Spool; False: weder noch (tempfail)."""
     received = time.time()
+    extra = {}
     try:
-        deliver(envelope, message, token)
+        mode = breaker.admit()
+        if mode == "spool":
+            extra = {"breaker_direct": 1}
+            raise SmtpError(f"Kurzschluss offen (piler antwortete nicht), noch {breaker.remaining():.0f} s")
+        if mode == "probe":
+            log("Kurzschluss halb offen: Probe-Zustellung an piler")
+            save_stats(breaker="half-open")
+        try:
+            deliver(envelope, message, token)
+        except (OSError, SmtpError) as e:
+            report(getattr(e, "timeout", False) or isinstance(e, TimeoutError))
+            raise
+        report(False)
         save_stats(archived=1, last_archived=time.time(), **counted(envelope, received))
         return True
     except (OSError, SmtpError) as e:
@@ -324,9 +416,14 @@ def archive(envelope, message, token):
             name = spool(envelope, message)
         except OSError as e2:
             log(f"FEHLER: Spool gescheitert ({e2}), tempfail an Stalwart")
-            save_stats(failed=1, last_error=time.time(), last_error_text=f"Spool: {e2}", **counted(envelope, received))
+            save_stats(failed=1, last_error=time.time(), last_error_text=f"Spool: {e2}", **counted(envelope, received),
+                       **extra)
             return False
-        save_stats(spooled=1, last_error=time.time(), last_error_text=str(e), **counted(envelope, received))
+        if extra:
+            # last_error_text bleibt die Ursache (Zeitüberschreitung), nicht der Kurzschluss
+            save_stats(spooled=1, **counted(envelope, received), **extra)
+        else:
+            save_stats(spooled=1, last_error=time.time(), last_error_text=str(e), **counted(envelope, received))
         log(f"im Spool: {name}")
         return True
 
@@ -354,9 +451,12 @@ def retry_spool(token, timeout=RETRY_TIMEOUT):
             deliver(envelope, message, token, timeout=timeout)
         except (OSError, SmtpError) as e:
             log(f"Spool: {eml.name} noch nicht archiviert ({e})")
+            if getattr(e, "timeout", False) or isinstance(e, TimeoutError):
+                report(True)
             if getattr(e, "code", None) and e.code >= 500:
                 continue
             return
+        report(False)
         eml.unlink()
         meta.unlink(missing_ok=True)
         save_stats(archived=1, last_archived=time.time())
@@ -537,7 +637,9 @@ def main():
     stats.update({k: v for k, v in load_stats().items() if k in stats})
     now = time.time()
     # Zählung der übergebenen Mails beginnt mit dem ersten Start dieser Fassung
-    save_stats(started=now, received_since=stats.get("received_since") or now)
+    # Der Kurzschluss beginnt nach einem Neustart zu
+    save_stats(started=now, received_since=stats.get("received_since") or now, breaker="closed",
+               breaker_until=None)
     Milter.token = token
 
     def retry_loop():

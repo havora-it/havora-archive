@@ -5,6 +5,27 @@ havora-archive (0.13.1) unstable; urgency=medium
 
  -- Thorsten Spille <thorsten.spille@gmail.com>  Sat, 28 Nov 2026 15:30:00 +0100
 
+havora-archive (0.13.0) unstable; urgency=medium
+
+  * Journal-Brücke: Kurzschluss (Entscheidung Thorsten 2026-11-28). Nach
+    einer Zeitüberschreitung bei piler gehen neue Mails 60 s lang direkt in
+    den Spool, statt jeweils das Zeitbudget von 10 s abzuwarten (offen).
+    Danach versucht genau eine Mail die Zustellung (halb offen); gelingt sie
+    oder die Nachlieferung, ist der Kurzschluss zu, läuft sie ab, bleibt er
+    offen. Ablehnungen (5xx) und nicht erreichbares piler öffnen ihn nicht
+    (die Antwort kommt sofort). Dauer übersteuerbar mit
+    HAVORA_JOURNAL_BREAKER (Sekunden, 0 = aus), kein Feld in der
+    Antwortdatei. Zustand und Zähler in state/journal.json (breaker,
+    breaker_until, breaker_trips, breaker_direct), Wechsel im Log;
+    „Archiv Journal“ nennt den offenen Kurzschluss. Nach einem Neustart ist
+    er zu.
+  * Tests: Kurzschluss mit dem piler-Stub (Folgemails ohne Wartezeit, Probe
+    gelingt bzw. läuft ab, Nachlieferung schließt, 5xx/nicht erreichbar
+    öffnen nicht). E2E piler-hang: drei Folgemails bei angehaltenem piler
+    jeweils unter 5 s, nur die erste wartet das Zeitbudget ab.
+
+ -- Thorsten Spille <thorsten.spille@gmail.com>  Sat, 28 Nov 2026 12:00:00 +0100
+
 havora-archive (0.12.0) unstable; urgency=medium
 
   * Journal-Brücke (Entscheidung Thorsten 2026-11-27): Zeitbudget von 10 s
