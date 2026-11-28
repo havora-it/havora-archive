@@ -57,6 +57,7 @@
           }
         },
         "log_level": {
+          "description": "Protokollstufe von mailpiler (info: Normalbetrieb, debug: ausführlich zur Fehlersuche); Ausgabe im Journal",
           "enum": [
             "info",
             "debug"

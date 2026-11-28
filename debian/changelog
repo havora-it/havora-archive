@@ -1,3 +1,10 @@
+havora-archive (0.13.1) unstable; urgency=medium
+
+  * Schema: 1 Feld ohne description beschrieben (Feldreferenz im
+    Handbuch und havora answers explain; Lückenbericht der Docs-CI).
+
+ -- Thorsten Spille <thorsten.spille@gmail.com>  Sat, 28 Nov 2026 15:30:00 +0100
+
 havora-archive (0.12.0) unstable; urgency=medium
 
   * Journal-Brücke (Entscheidung Thorsten 2026-11-27): Zeitbudget von 10 s
