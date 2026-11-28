@@ -145,6 +145,10 @@ def test_journal_states(tmp_path):
     assert run(tmp_path, port="0", verify=GOOD_VERIFY)["Archiv Journal"][0] == 2
     s = run(tmp_path, journal={"spool": 3, "failed": 0, "last_error_text": "weg"}, verify=GOOD_VERIFY)
     assert s["Archiv Journal"][0] == 1 and "3 Mails im Spool" in s["Archiv Journal"][1]
+    assert "Kurzschluss" not in s["Archiv Journal"][1]
+    s = run(tmp_path, journal={"spool": 3, "failed": 0, "last_error_text": "weg", "breaker": "open"},
+            verify=GOOD_VERIFY)
+    assert s["Archiv Journal"][0] == 1 and "Kurzschluss offen" in s["Archiv Journal"][1]
     assert run(tmp_path, journal={"spool": 0, "failed": 1}, verify=GOOD_VERIFY)["Archiv Journal"][0] == 2
 
 
