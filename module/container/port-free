@@ -1,0 +1,54 @@
+#!/bin/bash
+# Wartet begrenzt, bis kein TCP-Socket im Netz des Pods mehr den lokalen
+# Port belegt (Issue #22). Aufruf aus piler-start vor piler-smtp:
+#   port-free <port> <höchstens Sekunden>
+# Exit 0, sobald der Port frei ist; 1, wenn er nach der Frist noch belegt ist.
+#
+# Hintergrund: Das Netz gehört dem Pod (--share=net) und überlebt den
+# Neustart von havora-archive-piler. Lief beim Stopp eine Verbindung zu
+# piler-smtp (Zustellung der Journal-Brücke aus dem Nachbarcontainer,
+# Healthcheck), schließt der Kernel sie zuerst auf der Seite von piler-smtp;
+# 127.0.0.1:25 bleibt dann bis zu 60 s in TIME-WAIT (bzw. FIN-WAIT).
+# piler-smtp setzt kein SO_REUSEADDR (misc.c, create_and_bind) und scheitert
+# solange mit "cannot bind to port: 0.0.0.0:25". Kein Prozess hält den
+# Port, nur der Kernel; deshalb hilft hier nur Warten, bis er ihn freigibt.
+#
+# Liest /proc/net/tcp und tcp6 (für Tests: HAVORA_PROC_NET), braucht kein ss.
+set -euo pipefail
+
+port=${1:?Port fehlt}
+limit=${2:?Frist in Sekunden fehlt}
+net=${HAVORA_PROC_NET:-/proc/net}
+hex=$(printf ':%04X' "$port")
+
+# Zustände der Sockets auf dem lokalen Port (leer: frei), z. B. "TIME-WAIT"
+states() {
+	local f sl local_addr st rest
+	for f in "$net/tcp" "$net/tcp6"; do
+		[ -r "$f" ] || continue
+		while read -r sl local_addr _ st rest; do
+			[ "$sl" = sl ] && continue
+			[ "${local_addr: -5}" = "$hex" ] || continue
+			case $st in
+				01) echo ESTAB ;; 02) echo SYN-SENT ;; 03) echo SYN-RECV ;;
+				04) echo FIN-WAIT-1 ;; 05) echo FIN-WAIT-2 ;; 06) echo TIME-WAIT ;;
+				07) echo CLOSE ;; 08) echo CLOSE-WAIT ;; 09) echo LAST-ACK ;;
+				0A) echo LISTEN ;; 0B) echo CLOSING ;; *) echo "$st" ;;
+			esac
+		done <"$f"
+	done
+}
+
+start=$SECONDS
+busy=$(states | sort | uniq -c | awk '{printf "%s%s %s", sep, $1, $2; sep=", "}')
+[ -z "$busy" ] && exit 0
+echo "havora-archive: Port $port noch belegt ($busy), warte bis zu $limit s"
+while [ $((SECONDS - start)) -lt "$limit" ]; do
+	sleep 1
+	if [ -z "$(states)" ]; then
+		echo "havora-archive: Port $port nach $((SECONDS - start)) s frei"
+		exit 0
+	fi
+done
+echo "havora-archive: Port $port nach $limit s noch belegt ($(states | sort | uniq -c | awk '{printf "%s%s %s", sep, $1, $2; sep=", "}'))" >&2
+exit 1

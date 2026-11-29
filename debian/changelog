@@ -1,3 +1,17 @@
+havora-archive (0.13.2) unstable; urgency=medium
+
+  * piler-start wartet vor piler-smtp begrenzt (höchstens 120 s), bis der
+    Port aus piler.conf (25) im Netz des Pods frei ist (neu:
+    container/port-free, liest /proc/net/tcp und tcp6). Ursache von #22:
+    Das Netz des Pods überlebt den Neustart von havora-archive-piler. Lief
+    beim Stopp eine Verbindung zu piler-smtp (Zustellung der Journal-Brücke
+    aus dem Nachbarcontainer, Healthcheck), steht 127.0.0.1:25 bis zu 60 s
+    in TIME-WAIT; piler-smtp bindet ohne SO_REUSEADDR und scheiterte mit
+    "cannot bind to port: 0.0.0.0:25", apply rollte zurück (purge rc 1).
+    Kein Prozess hielt den Port, nur der Kernel (Issue #22).
+
+ -- Thorsten Spille <thorsten.spille@gmail.com>  Sun, 29 Nov 2026 23:34:14 +0100
+
 havora-archive (0.13.1) unstable; urgency=medium
 
   * Schema: 1 Feld ohne description beschrieben (Feldreferenz im

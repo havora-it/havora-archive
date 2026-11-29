@@ -39,12 +39,12 @@ DEBIAN_FRONTEND=noninteractive apt-get install -qq -y /tmp/havora-core.deb /tmp/
 	/tmp/havora-identity.deb /tmp/havora-mariadb.deb /tmp/havora-proxy.deb /tmp/podman.deb >/dev/null
 DEBIAN_FRONTEND=noninteractive apt-get install -qq -y ../havora-archive_*.deb >/dev/null
 m=/usr/share/havora/modules/archive
-for f in module.yaml schema.json bin/status bin/retention bin/purge container/piler-start container/schema container/journal.py \
+for f in module.yaml schema.json bin/status bin/retention bin/purge container/piler-start container/port-free container/schema container/journal.py \
 	quadlet/havora-archive.pod quadlet/havora-archive-piler.container quadlet/havora-archive-schema.container quadlet/havora-archive-journal.container \
 	templates/piler.conf.j2 templates/config-site.php.j2 templates/archive.nft.j2; do
 	test -f "$m/$f"
 done
-test -x $m/bin/status && test -x $m/bin/retention && test -x $m/bin/purge && test -x $m/container/piler-start && test -x $m/container/journal.py && test -x $m/container/schema
+test -x $m/bin/status && test -x $m/bin/retention && test -x $m/bin/purge && test -x $m/container/piler-start && test -x $m/container/port-free && test -x $m/container/journal.py && test -x $m/container/schema
 test -x /usr/sbin/havora-archive
 u=/usr/lib/systemd/system
 systemd-analyze verify $u/havora-archive-setup.service $u/havora-archive-setup.timer \
