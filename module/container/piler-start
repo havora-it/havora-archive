@@ -91,6 +91,13 @@ rsyslogd -n &
 service cron start >/dev/null
 service php8.5-fpm start >/dev/null
 service nginx start >/dev/null
+# Port von piler-smtp im Netz des Pods: Nach einem Neustart kann der Kernel
+# ihn noch bis zu 60 s in TIME-WAIT halten (piler-smtp bindet ohne
+# SO_REUSEADDR, Issue #22); begrenzt warten statt "cannot bind" und
+# gescheitertem Neustart. Ist er nach 120 s noch belegt, scheitert
+# piler-smtp sichtbar und systemd startet neu.
+smtp_port=$(sed -n 's/^listen_port=\([0-9][0-9]*\)$/\1/p' /etc/piler/piler.conf | tail -n1)
+/havora/bin/port-free "${smtp_port:-25}" 120 || true
 /usr/sbin/piler-smtp -d
 /usr/sbin/piler -d
 log "gestartet"
