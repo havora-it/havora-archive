@@ -1,9 +1,10 @@
 #!/usr/bin/python3 -I
 """havora-archive: Betrieb des Mailarchivs (havora-archive, ADR 0028), als root.
 
-  havora-archive setup              CA des DC, AD-Gruppen, lokale Konten des
-                                    WebUI sperren (Schema und Trigger:
-                                    Einmal-Container havora-archive-schema)
+  havora-archive setup              CA des DC, DNs der Rollen-Gruppen, lokale
+                                    Konten des WebUI sperren (Schema und
+                                    Trigger: Einmal-Container
+                                    havora-archive-schema)
   havora-archive verify             alle Mails entschlüsseln und gegen ihre
                                     SHA-256 prüfen (Integrität)
   havora-archive export --from JJJJ-MM-TT --to JJJJ-MM-TT [--address A] [--out DATEI]
@@ -29,8 +30,8 @@
                                     Quittungen anzeigen
   havora-archive retention-check    für havora module purge: Exit 1, solange
                                     Mails in der Frist liegen
-  havora-archive purge-hook         für havora module purge: selbst angelegte
-                                    AD-Gruppen und Zustand entfernen
+  havora-archive purge-hook         für havora module purge: Zustand
+                                    entfernen (AD-Gruppen bleiben)
 
 Einstellungen: /etc/havora/archive.json (havora apply). Datenbank piler im
 gemeinsamen MariaDB: mit dem Laufzeitkonto von mailpiler (.my.cnf im
@@ -39,6 +40,7 @@ Container havora-archive-piler); nur info liest die Trigger als Eigentümer
 Ergebnisse für havora status unter /var/lib/havora-archive/.
 """
 import argparse
+import base64
 import csv
 import datetime
 import errno
@@ -73,9 +75,13 @@ PILER = "havora-archive-piler"
 # Gemeinsames MariaDB (havora-mariadb): auf dem Host 127.0.0.1:3306, im Pod
 # von havora-archive 169.254.1.3 (pasta --map-host-loopback)
 DB_HOST, DB_PORT = "169.254.1.3", "3306"
-# Kennzeichen der AD-Gruppen, die setup selbst anlegt (adminDescription):
-# purge entfernt nur diese, vom Kunden angelegte bleiben
-GROUP_MARK = "havora-archive"
+# DNs der Rollen-Gruppen für mailpiler: setup schreibt sie nach etc/ im
+# Home (im Container /etc/piler), config-site.php bindet die Datei ein.
+# Die Gruppen selbst legt havora-identity an (module.yaml: directory, ADR
+# 0052); bis 0.13 tat das setup (Kennzeichen adminDescription
+# havora-archive). Der Kunde darf sie verschieben, der DN folgt
+ROLE_DNS = "havora-groups.php"
+ROLES = (("auditor_group", "LDAP_AUDITOR_MEMBER_DN"), ("admin_group", "LDAP_ADMIN_MEMBER_DN"))
 ADDRESS = re.compile(r"^[^@\s'\"\\]+@[^@\s'\"\\]+$")
 # Quittungen (ack): Vergleich aus bin/status des Moduls, Protokoll
 MODULE_DIR = Path(os.environ.get("HAVORA_ARCHIVE_MODULE", "/usr/share/havora/modules/archive"))
@@ -187,35 +193,49 @@ def group_attributes(group):
     if done.returncode != 0:
         return None
     values = {}
-    # LDIF: lange Zeilen gehen mit führendem Leerzeichen weiter
+    # LDIF: lange Zeilen gehen mit führendem Leerzeichen weiter; „::“ heißt
+    # Base64 (z. B. Umlaute im DN einer OU des Kunden)
     for line in done.stdout.replace("\n ", "").splitlines():
         key, sep, value = line.partition(": ")
+        if sep and key.endswith(":"):
+            key, value = key[:-1], base64.b64decode(value.strip()).decode()
         if sep and key in ("dn", "adminDescription"):
             values[key] = value.strip()
     return values
 
 
-def ensure_groups(c):
-    """Rollen-Gruppen anlegen, wenn sie fehlen, und als von havora angelegt
-    kennzeichnen (adminDescription: havora-archive). Gibt es eine Gruppe
-    schon (z. B. vom Kunden angelegt), bleibt sie unverändert."""
-    created = []
-    for key, description in (("auditor_group", "Havora: Prüfer im Mailarchiv (sehen alle archivierten Mails)"),
-                             ("admin_group", "Havora: Verwaltung des Mailarchivs (Einstellungen, keine Mails)")):
-        group = c[key]
-        if group_attributes(group) is not None:
-            continue
-        samba("samba-tool", "group", "add", group, "--description", description)
-        attrs = group_attributes(group) or {}
-        ldif = (f"dn: {attrs.get('dn', '')}\nchangetype: modify\nreplace: adminDescription\n"
-                f"adminDescription: {GROUP_MARK}\n")
-        mark = samba("ldbmodify", "-H", "/var/lib/samba/private/sam.ldb", input=ldif, check=False)
-        if not attrs.get("dn") or mark.returncode != 0:
-            # ohne Kennzeichen entfernte purge sie nie: lieber neu versuchen
-            samba("samba-tool", "group", "delete", group, check=False)
-            raise Fail(f"AD-Gruppe {group} nicht gekennzeichnet: {mark.stderr.strip()[-200:]}")
-        created.append(group)
-    return created
+def php_string(text):
+    """PHP-Text in einfachen Anführungszeichen."""
+    return "'" + text.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def role_dns(c):
+    """DNs der Rollen-Gruppen aus dem AD: ({Schlüssel von mailpiler: DN},
+    [fehlende Gruppen]). Fehlt eine, hat havora-identity sie noch nicht
+    angelegt (nächster Lauf)."""
+    found, missing = {}, []
+    for key, setting in ROLES:
+        attrs = group_attributes(c[key])
+        if attrs is None or not attrs.get("dn"):
+            missing.append(c[key])
+        else:
+            found[setting] = attrs["dn"]
+    return found, missing
+
+
+def write_role_dns(found):
+    """etc/havora-groups.php (im Container /etc/piler) mit den DNs; True,
+    wenn geändert. mailpiler liest config-site.php bei jeder Anfrage, ein
+    Neustart ist nicht nötig."""
+    text = ("<?php\n// havora-archive setup: DNs der Rollen-Gruppen aus dem AD (nicht bearbeiten)\n"
+            + "".join(f"$config['{k}'] = {php_string(v)};\n" for k, v in sorted(found.items())))
+    target = HOME / "etc" / ROLE_DNS
+    st = safefs.stat(str(target))
+    if st is not None and safefs.read_bytes(str(target)) == text.encode():
+        return False
+    pw = pwd.getpwnam(USER)
+    safefs.write_file(str(target), text.encode(), 0o644, pw.pw_uid, pw.pw_gid, parents=True, parent_mode=0o755)
+    return True
 
 
 def copy_dc_ca():
@@ -246,9 +266,9 @@ def cmd_setup(args):
     try:
         if copy_dc_ca():
             result["steps"].append("CA des DC übernommen")
-        created = ensure_groups(c)
-        if created:
-            result["steps"].append("AD-Gruppen angelegt: " + ", ".join(created))
+        found, missing = role_dns(c)
+        if found and write_role_dns(found):
+            result["steps"].append("DNs der Rollen-Gruppen: " + "; ".join(found.values()))
         # Schema und Trigger legt der Einmal-Container havora-archive-schema
         # vor jedem Start von piler an (Eigentümer der Datenbank); hier nur
         # Daten, mit dem Laufzeitkonto
@@ -257,6 +277,8 @@ def cmd_setup(args):
             "WHERE `key` = 'enable_purge';\n")
         result["steps"].append("Lokale Konten gesperrt, Löschen nach Ablauf "
                                + ("an" if c["purge_expired"] else "aus"))
+        if missing:
+            raise Fail("AD-Gruppe fehlt noch (legt havora-identity an): " + ", ".join(missing))
     except (Fail, subprocess.SubprocessError, OSError, safefs.SafeFsError) as e:
         result["pending"] = str(e)
         # seit wann ununterbrochen ausstehend (Status warnt erst nach 30 min)
@@ -606,31 +628,9 @@ def cmd_retention_check(args):
 
 
 def cmd_purge_hook(args):
-    """hooks.purge: AD-Gruppen der Rollen entfernen, aber nur die, die setup
-    selbst angelegt hat (adminDescription havora-archive); vom Kunden
-    angelegte bleiben (Hinweis). Zustand unter /var/lib/havora-archive
-    löschen. Fehler beim DC brechen purge nicht ab (Hinweis), die Gruppen
-    lassen sich von Hand löschen."""
-    try:
-        c = conf()
-    except (OSError, ValueError):
-        c = {}
-    for key in ("auditor_group", "admin_group"):
-        group = c.get(key)
-        if not group:
-            continue
-        try:
-            attrs = group_attributes(group)
-            if attrs is None:
-                continue
-            if attrs.get("adminDescription") == GROUP_MARK:
-                samba("samba-tool", "group", "delete", group)
-                log(f"AD-Gruppe {group} entfernt")
-            else:
-                log(f"HINWEIS: AD-Gruppe {group} nicht von havora angelegt, bleibt bestehen; "
-                    "bei Bedarf von Hand löschen")
-        except (subprocess.SubprocessError, OSError) as e:
-            log(f"HINWEIS: AD-Gruppe {group} nicht entfernt ({e}); bei Bedarf von Hand löschen")
+    """hooks.purge: Zustand unter /var/lib/havora-archive löschen. Die
+    AD-Gruppen der Rollen bleiben (ADR 0052: Mitgliedschaften sind
+    Kundendaten; havora module purge nennt sie mit Mitgliederzahl)."""
     if STATE.is_dir():
         shutil.rmtree(STATE, ignore_errors=True)
     log("HINWEIS: Mit dem Dataset archive geht auch piler.key (Schlüssel der archivierten Mails); "

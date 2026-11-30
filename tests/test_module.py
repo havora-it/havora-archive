@@ -60,7 +60,10 @@ def env(directory, config):
 
     e.globals.update(config=config, module=META, home="/srv/hv/archive", hostname=hostname,
                      secret=lambda name: f"geheim-{name}", ldap_account=ldap_account,
-                     database=database, visibility=fake_visibility(config))
+                     database=database, visibility=fake_visibility(config),
+                     # Nachbau von directory_ou() (havora-core >= 0.165.0), alter Baum
+                     directory_ou=lambda role, layout=None: {"groups": "CN=Users"}[role] + "," + ",".join(
+                         f"DC={p}" for p in config["identity"]["realm"].lower().split(".")))
     return e
 
 
@@ -145,7 +148,7 @@ def test_module_contract():
 def test_module_yaml_fields():
     allowed = {"name", "package", "tier", "user", "subids", "datasets", "requires", "publish", "hostnames", "exposure",
                "ldap_accounts", "secrets", "healthchecks", "notices", "files", "quadlets", "enable",
-               "status_checks", "sockets", "databases", "retention", "hooks", "portal"}
+               "status_checks", "sockets", "databases", "retention", "hooks", "portal", "directory"}
     assert set(META) <= allowed
     for notice in META["notices"]:
         assert set(notice) <= {"when", "path", "message", "level"} and re.fullmatch(r"[a-z0-9_/-]+", notice["path"])
@@ -243,6 +246,9 @@ def test_config_site_sso_only():
     for key, value in expect.items():
         assert f"$config['{key}'] = {value};" in php, key
     assert "$config[SITE_NAME_CONST] = 'archive.muster.de';" in php
+    # Wirkliche DNs der Rollen-Gruppen schreibt havora-archive setup (ADR 0052)
+    assert "include '/etc/piler/havora-groups.php';" in php
+    assert php.index("$config['LDAP_ADMIN_MEMBER_DN']") < php.index("include '/etc/piler/havora-groups.php'")
     assert "$config['PROVIDED_BY'] = 'Muster & Söhne';" in php
     # Sitzung an Remote-User gebunden
     assert "$_SESSION['havora_sso'] !== $havora_sso" in php and "session_regenerate_id(true)" in php
@@ -416,3 +422,15 @@ def test_webui_unix_socket():
 def test_module_lint_with_core():
     modules = pytest.importorskip("havora.modules")
     assert modules.lint_module(MODULE) == []
+
+
+def test_directory_groups():
+    """Rollen-Gruppen nur deklariert (ADR 0052), havora-identity legt sie an."""
+    groups = META["directory"]["groups"]
+    assert [g["name"] for g in groups] == [{"config": "archive.auditor_group"}, {"config": "archive.admin_group"}]
+    for g in groups:
+        assert g["kind"] == "access" and g["initial_members"] == "none"
+        assert g["description"].startswith("Havora: ")
+        assert CONFIG["archive"][g["name"]["config"].split(".")[1]]
+    text = (ROOT / "sbin/havora-archive").read_text()
+    assert "group add" not in text and "group delete" not in text and "ldbmodify" not in text

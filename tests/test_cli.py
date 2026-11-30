@@ -1,6 +1,8 @@
 """sbin/havora-archive: SQL der Aufbewahrung, Argumente."""
+import base64
 import importlib.machinery
 import importlib.util
+import os
 from pathlib import Path
 
 import pytest
@@ -102,8 +104,7 @@ class Done:
 
 
 def fake_dc(groups):
-    """samba-tool group show/add/delete und ldbmodify gegen ein dict
-    {Gruppe: adminDescription oder None}."""
+    """samba-tool group show gegen ein dict {Gruppe: DN oder None (Base64)}."""
     calls = []
 
     def samba(*args, check=True, input=None):
@@ -111,35 +112,48 @@ def fake_dc(groups):
         if args[:3] == ("samba-tool", "group", "show"):
             if args[3] not in groups:
                 return Done(255, stderr="Unable to find group")
+            dn = groups[args[3]]
+            if dn is None:
+                # Umlaut im DN: LDIF mit „dn::“ und Base64
+                return Done(0, "dn:: " + base64.b64encode(f"CN={args[3]},OU=Büro,DC=ad,DC=x".encode()).decode()
+                            + "\nadminDescription: havora:archive\n")
             # lange DN wie im LDIF umgebrochen
-            out = f"dn: CN={args[3]},CN=Users,DC=ad,DC=sehr-lange-domain-fuer-den-umbruch,DC=\n de\n"
-            if groups[args[3]]:
-                out += f"adminDescription: {groups[args[3]]}\n"
-            return Done(0, out)
-        if args[:3] == ("samba-tool", "group", "add"):
-            groups[args[3]] = None
-        if args[:3] == ("samba-tool", "group", "delete"):
-            groups.pop(args[3], None)
-        if args[0] == "ldbmodify":
-            group = input.split(",")[0].removeprefix("dn: CN=")
-            groups[group] = input.rsplit("adminDescription: ", 1)[1].strip()
+            return Done(0, f"dn: {dn[:40]}\n {dn[40:]}\nadminDescription: havora:archive\n")
         return Done(0)
     return samba, calls
 
 
-def test_ensure_groups_marks_own_groups_only(monkeypatch):
-    groups = {"havora-archive-admins": "vom Kunden"}
-    samba, calls = fake_dc(groups)
+CONF = {"auditor_group": "havora-archive-auditors", "admin_group": "havora-archive-admins"}
+
+
+def test_role_dns(monkeypatch):
+    """DNs aus dem AD (auch verschoben, umgebrochen, Base64); fehlende Gruppe gemeldet, nie angelegt."""
+    long = "CN=havora-archive-auditors,OU=Groups,OU=Havora,DC=ad,DC=sehr-lange-domain-fuer-den-umbruch,DC=de"
+    samba, calls = fake_dc({"havora-archive-auditors": long})
     monkeypatch.setattr(cli, "samba", samba)
-    created = cli.ensure_groups({"auditor_group": "havora-archive-auditors", "admin_group": "havora-archive-admins"})
-    assert created == ["havora-archive-auditors"]
-    assert groups == {"havora-archive-admins": "vom Kunden", "havora-archive-auditors": "havora-archive"}
-    ldif = [i for a, i in calls if a[0] == "ldbmodify"][0]
-    assert ldif.startswith("dn: CN=havora-archive-auditors,CN=Users,DC=ad,DC=sehr-lange-domain-fuer-den-umbruch,"
-                           "DC=de\nchangetype: modify\n")
-    # zweiter Lauf: nichts mehr anzulegen
-    assert cli.ensure_groups({"auditor_group": "havora-archive-auditors",
-                              "admin_group": "havora-archive-admins"}) == []
+    assert cli.role_dns(CONF) == ({"LDAP_AUDITOR_MEMBER_DN": long}, ["havora-archive-admins"])
+    assert all(a[:3] == ("samba-tool", "group", "show") for a, i in calls)
+    samba, calls = fake_dc({"havora-archive-auditors": long, "havora-archive-admins": None})
+    monkeypatch.setattr(cli, "samba", samba)
+    found, missing = cli.role_dns(CONF)
+    assert not missing and found["LDAP_ADMIN_MEMBER_DN"] == "CN=havora-archive-admins,OU=Büro,DC=ad,DC=x"
+
+
+def test_write_role_dns(monkeypatch, tmp_path):
+    """etc/havora-groups.php für mailpiler; nur bei Änderung neu, Anführungszeichen maskiert."""
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    me = cli.pwd.getpwuid(os.getuid())
+    monkeypatch.setattr(cli.pwd, "getpwnam", lambda name: me)
+    monkeypatch.setattr(cli.safefs, "write_file", lambda path, data, mode, uid, gid, **kw: (
+        Path(path).parent.mkdir(parents=True, exist_ok=True), Path(path).write_bytes(data)))
+    found = {"LDAP_AUDITOR_MEMBER_DN": "CN=pruefer,OU=Groups,OU=Havora,DC=ad,DC=x",
+             "LDAP_ADMIN_MEMBER_DN": "CN=O'Brien\\, Team,OU=Groups,DC=ad,DC=x"}
+    assert cli.write_role_dns(found) is True
+    text = (tmp_path / "etc/havora-groups.php").read_text()
+    assert text.startswith("<?php\n")
+    assert "$config['LDAP_AUDITOR_MEMBER_DN'] = 'CN=pruefer,OU=Groups,OU=Havora,DC=ad,DC=x';" in text
+    assert "$config['LDAP_ADMIN_MEMBER_DN'] = 'CN=O\\'Brien\\\\, Team,OU=Groups,DC=ad,DC=x';" in text
+    assert cli.write_role_dns(found) is False
 
 
 def test_retention_check(monkeypatch, tmp_path, capsys):
@@ -173,23 +187,19 @@ def test_retention_check_without_database(monkeypatch, tmp_path, capsys):
 
 
 def test_purge_hook(monkeypatch, tmp_path, capsys):
+    """Zustand weg, AD-Gruppen bleiben (ADR 0052): kein Aufruf von samba."""
     conf = tmp_path / "archive.json"
-    conf.write_text('{"auditor_group": "havora-archive-auditors", "admin_group": "pruefer-kunde", '
-                    '"other": 1}')
+    conf.write_text('{"auditor_group": "havora-archive-auditors", "admin_group": "pruefer-kunde"}')
     state = tmp_path / "state"
     state.mkdir()
     (state / "setup.json").write_text("{}")
     monkeypatch.setattr(cli, "CONF", conf)
     monkeypatch.setattr(cli, "STATE", state)
-    groups = {"havora-archive-auditors": "havora-archive", "pruefer-kunde": None}
-    samba, calls = fake_dc(groups)
+    samba, calls = fake_dc({"havora-archive-auditors": "CN=havora-archive-auditors,CN=Users,DC=ad,DC=x"})
     monkeypatch.setattr(cli, "samba", samba)
     assert cli.cmd_purge_hook(None) == 0
-    # nur die selbst angelegte Gruppe weg, die des Kunden bleibt (Hinweis)
-    assert groups == {"pruefer-kunde": None}
-    assert not state.exists()
-    out = capsys.readouterr().out
-    assert "piler.key" in out and "pruefer-kunde nicht von havora angelegt" in out
+    assert calls == [] and not state.exists()
+    assert "piler.key" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("address, ok", [("anna@muster.de", True), ("x'; DROP TABLE metadata; --@a", False),
@@ -207,7 +217,6 @@ def test_root_required(capsys, monkeypatch):
 # --- Angriffe über Symlinks (havora.safefs): setup läuft als root und
 # schreibt in /srv/hv/archive (hv-archive) bzw. liest aus dem Home von
 # hv-identity. Nur als root aussagekräftig (CI-Container).
-import os  # noqa: E402
 
 ATTACKER = 65534  # nobody
 needs_root = pytest.mark.skipif(os.geteuid() != 0, reason="Angriffstest braucht root (Container)")

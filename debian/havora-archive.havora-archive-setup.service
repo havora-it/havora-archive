@@ -1,5 +1,5 @@
 [Unit]
-Description=Havora Workspace: Mailarchiv einrichten (CA des DC, AD-Gruppen, Schutz der Datenbank)
+Description=Havora Workspace: Mailarchiv einrichten (CA des DC, Rollen-Gruppen, Schutz der Datenbank)
 Documentation=man:havora-archive(8)
 After=havora-unlock.service havora-data-unlocked.target
 # Nur mit entsperrten Daten (Home von hv-archive)

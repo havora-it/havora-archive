@@ -27,7 +27,7 @@
           "type": "string",
           "pattern": "^[A-Za-z0-9][A-Za-z0-9 ._-]{0,62}$",
           "default": "havora-archive-auditors",
-          "description": "AD-Gruppe der Prüfer (Rolle auditor in mailpiler): sehen und exportieren alle archivierten Mails, etwa für die Betriebsprüfung (Z1). Nur direkte Mitglieder zählen. havora-archive setup legt die Gruppe an."
+          "description": "AD-Gruppe der Prüfer (Rolle auditor in mailpiler): sehen und exportieren alle archivierten Mails, etwa für die Betriebsprüfung (Z1). Nur direkte Mitglieder zählen. havora-identity legt die Gruppe an (module.yaml: directory)."
         },
         "admin_group": {
           "type": "string",

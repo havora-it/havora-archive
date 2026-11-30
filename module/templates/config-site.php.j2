@@ -77,9 +77,14 @@ $config['LDAP_ACCOUNT_OBJECTCLASS'] = 'user';
 $config['LDAP_DISTRIBUTIONLIST_OBJECTCLASS'] = 'group';
 $config['LDAP_DISTRIBUTIONLIST_ATTR'] = 'member';
 // Rollen (direkte Mitgliedschaft): Prüfer sehen alle Mails, Verwalter die
-// Einstellungen (keine Mails)
-$config['LDAP_AUDITOR_MEMBER_DN'] = 'CN={{ a.auditor_group }},CN=Users,{{ base_dn }}';
-$config['LDAP_ADMIN_MEMBER_DN'] = 'CN={{ a.admin_group }},CN=Users,{{ base_dn }}';
+// Einstellungen (keine Mails). Vorgabe: DN in der OU, in der havora-identity
+// die Gruppen anlegt; die wirklichen DNs (auch nach Verschieben) liest
+// havora-archive setup zur Laufzeit aus dem AD (havora-groups.php)
+$config['LDAP_AUDITOR_MEMBER_DN'] = 'CN={{ a.auditor_group }},{{ directory_ou('groups') }}';
+$config['LDAP_ADMIN_MEMBER_DN'] = 'CN={{ a.admin_group }},{{ directory_ou('groups') }}';
+if (is_readable('/etc/piler/havora-groups.php')) {
+    include '/etc/piler/havora-groups.php';
+}
 $config['ADMIN_CAN_POWER_SEARCH'] = 0;
 
 // GoBD: Löschen über das WebUI aus (auch nicht mit Freigabe); nach Ablauf
