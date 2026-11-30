@@ -20,6 +20,21 @@ tier: standard
 user: hv-archive
 ldap_accounts:
   - name: archive
+# AD-Gruppen der Rollen (ADR 0052, havora-core >= 0.165.0, havora-identity
+# >= 0.55.0): havora-identity legt fehlende leer an (OU=Groups,OU=Havora,
+# Kennzeichen havora:archive); havora-archive setup liest ihre DNs zur
+# Laufzeit für mailpiler. Bis 0.13 legte setup sie selbst an (Kennzeichen
+# havora-archive)
+directory:
+  groups:
+    - name: {config: archive.auditor_group}
+      kind: access
+      description: "Havora: Prüfer im Mailarchiv, sehen alle archivierten Mails (havora-archive)"
+      initial_members: none
+    - name: {config: archive.admin_group}
+      kind: access
+      description: "Havora: Verwaltung des Mailarchivs, Einstellungen ohne Mails (havora-archive)"
+      initial_members: none
 datasets:
   # Home: Konfiguration (conf/, gerendert), etc/ (piler.key, Schlüssel der
   # Mails!), tls/, state/ (Journal, Spool), spool/ und error/ von piler,
@@ -53,8 +68,8 @@ retention:
   reason: "Aufbewahrungsfrist archivierter Mails (§ 147 AO, § 257 HGB)"
   check: bin/retention
 hooks:
-  # purge: AD-Gruppen der Rollen und Zustand unter /var/lib/havora-archive
-  # entfernen, Hinweis auf piler.key (mit dem Dataset weg)
+  # purge: Zustand unter /var/lib/havora-archive entfernen, Hinweis auf
+  # piler.key (mit dem Dataset weg). Die AD-Gruppen bleiben (ADR 0052)
   purge: bin/purge
 # Erreichbarkeit (ADR 0042, havora-core >= 0.120.0): archive.<domain>,
 # übersteuerbar mit domain.hostnames.archive (z. B. archiv, als Vorgabe des
@@ -206,7 +221,7 @@ enable:
   # ab 0.6.0): beim Booten legt es systemd-tmpfiles an, beim ersten apply
   # diese Unit (hv-archive und hv-proxy gibt es erst dann)
   - havora-archive-rundir.service
-  # CA des DC, AD-Gruppen, lokale Konten des WebUI sperren; beim ersten apply laufen die Container noch nicht: dann
+  # CA des DC, DNs der Rollen-Gruppen, lokale Konten des WebUI sperren; beim ersten apply laufen die Container noch nicht: dann
   # „ausstehend“ (Status), der Timer zieht alle 10 Minuten nach
   - havora-archive-setup.service
   - havora-archive-setup.timer

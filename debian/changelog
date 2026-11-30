@@ -1,3 +1,19 @@
+havora-archive (0.14.0) unstable; urgency=medium
+
+  * AD-Gruppen der Rollen per directory in module.yaml (ADR 0052):
+    havora-identity legt archive.auditor_group und admin_group an
+    (OU=Groups,OU=Havora, Kennzeichen havora:archive). setup legt keine
+    Gruppen mehr an, sondern liest ihre DNs zur Laufzeit aus dem AD und
+    schreibt sie nach etc/havora-groups.php (im Container /etc/piler,
+    config-site.php bindet sie ein): auch verschobene Gruppen und der Umzug
+    nach OU=Havora funktionieren ohne festes CN=Users. Fehlt eine Gruppe
+    noch, bleibt setup ausstehend.
+  * purge-hook löscht die AD-Gruppen nicht mehr (Mitgliedschaften sind
+    Kundendaten; havora module purge nennt sie).
+  * Depends: havora-core (>= 0.165.0), havora-identity (>= 0.55.0).
+
+ -- Thorsten Spille <thorsten.spille@gmail.com>  Mon, 30 Nov 2026 18:00:00 +0100
+
 havora-archive (0.13.2) unstable; urgency=medium
 
   * piler-start wartet vor piler-smtp begrenzt (höchstens 120 s), bis der

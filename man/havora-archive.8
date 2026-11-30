@@ -34,10 +34,11 @@ das Archiv (ADR 0028). Der Befehl läuft nur als root.
 .SH BEFEHLE
 .TP
 .B setup
-Kopiert die CA des DC (LDAPS) nach /srv/hv/archive/tls, legt die AD-Gruppen
-der Prüfer und der Verwaltung an, wenn sie fehlen (archive.auditor_group,
-archive.admin_group; gekennzeichnet mit adminDescription havora-archive),
-sperrt die lokalen Konten des WebUI und stellt Löschen nach Ablauf wie
+Kopiert die CA des DC (LDAPS) nach /srv/hv/archive/tls, liest die DNs der
+AD-Gruppen der Prüfer und der Verwaltung (archive.auditor_group,
+archive.admin_group; angelegt von havora-identity) und schreibt sie für
+mailpiler nach /srv/hv/archive/etc/havora-groups.php (fehlt eine Gruppe noch:
+ausstehend), sperrt die lokalen Konten des WebUI und stellt Löschen nach Ablauf wie
 archive.purge_expired ein (mit dem Laufzeitkonto von mailpiler). Schema und
 Trigger der Aufbewahrung (bis zum Ende des Kalenderjahres plus
 archive.retention_years, kein Löschen vor Ablauf, unveränderbare Metadaten)
@@ -102,9 +103,9 @@ Ist die Datenbank nicht erreichbar, gilt ein nicht leerer Store als
 aufzubewahren.
 .TP
 .B purge-hook
-Für havora module purge (hooks.purge): entfernt die AD-Gruppen der Rollen,
-soweit setup sie angelegt hat (vom Kunden angelegte bleiben, mit Hinweis),
-und /var/lib/havora-archive; Datasets, Nutzer und Secrets löscht havora.
+Für havora module purge (hooks.purge): entfernt /var/lib/havora-archive;
+Datasets, Nutzer und Secrets löscht havora. Die AD-Gruppen der Rollen
+bleiben (havora module purge nennt sie).
 .SH DATEIEN
 .TP
 /etc/havora/archive.json
