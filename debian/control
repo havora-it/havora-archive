@@ -11,7 +11,7 @@ Rules-Requires-Root: no
 
 Package: havora-archive
 Architecture: all
-Depends: havora-core (>= 0.165.0), havora-host (>= 0.80.0), havora-identity (>= 0.55.0), havora-mariadb (>= 0.3.0), havora-proxy (>= 0.20.0), podman, python3, ${misc:Depends}
+Depends: havora-core (>= 0.167.0), havora-host (>= 0.80.0), havora-identity (>= 0.55.0), havora-mariadb (>= 0.3.0), havora-proxy (>= 0.20.0), podman, python3, ${misc:Depends}
 Description: Havora Workspace – Mailarchiv (mailpiler)
  Mailarchiv auf Basis von mailpiler (Community Edition), rootless im Pod
  des Dienstnutzers hv-archive (mailpiler, Manticore, Journal-Brücke) unter
