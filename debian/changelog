@@ -1,3 +1,12 @@
+havora-archive (0.15.0) unstable; urgency=medium
+
+  * Verzeichnis (ADR 0052): directory.refresh nennt havora-archive-
+    setup.service; havora-identity startet sie nach directory migrate
+    --apply bzw. --undo neu (DNs der Rollen-Gruppen in havora-
+    groups.php). Braucht havora-core >= 0.167.0.
+
+ -- Thorsten Spille <thorsten.spille@gmail.com>  Tue, 01 Dec 2026 12:00:00 +0100
+
 havora-archive (0.14.0) unstable; urgency=medium
 
   * AD-Gruppen der Rollen per directory in module.yaml (ADR 0052):

@@ -35,6 +35,10 @@ directory:
       kind: access
       description: "Havora: Verwaltung des Mailarchivs, Einstellungen ohne Mails (havora-archive)"
       initial_members: none
+  # Nach havora-identity directory migrate neu starten (ADR 0052, havora-core
+  # >= 0.167.0): schreibt die DNs der Rollen-Gruppen nach havora-groups.php
+  refresh:
+    - unit: havora-archive-setup.service
 datasets:
   # Home: Konfiguration (conf/, gerendert), etc/ (piler.key, Schlüssel der
   # Mails!), tls/, state/ (Journal, Spool), spool/ und error/ von piler,
