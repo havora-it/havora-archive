@@ -213,6 +213,8 @@ def test_quadlet_rules():
     # WebUI nur über den Unix-Socket (ab 0.6.0, ADR 0037)
     assert ports == []
     assert "AddHost=dc.ad.muster.de:169.254.1.3" in pod
+    # Pod bleibt, wenn alle Container zugleich neu starten (Quadlet: stop)
+    assert re.findall(r"^PodmanArgs=(.*)$", pod, re.MULTILINE) == ["--share=net --exit-policy=continue"]
     assert ini(render("havora-archive-journal.container", quadlet=True))["Container"]["ReadOnly"] == "true"
 
 
