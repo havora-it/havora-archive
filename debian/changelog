@@ -1,3 +1,12 @@
+havora-archive (0.15.1) unstable; urgency=medium
+
+  * Pod havora-archive mit --exit-policy=continue statt stop (Quadlet):
+    Stoppen alle Container zugleich, hält podman den Pod nicht mehr an und
+    der Neustart scheitert nicht an „Bound to unit havora-archive-
+    pod.service, but unit isn't active“ (wie havora-dms 0.13.1).
+
+ -- Thorsten Spille <thorsten.spille@gmail.com>  Thu, 03 Dec 2026 15:06:26 +0100
+
 havora-archive (0.15.0) unstable; urgency=medium
 
   * Verzeichnis (ADR 0052): directory.refresh nennt havora-archive-
