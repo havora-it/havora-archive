@@ -20,6 +20,11 @@ ConditionPathIsMountPoint=%h/store
 Image=registry.havora-it.de/havora-archive/piler:1.4
 ContainerName=havora-archive-piler
 Pod=havora-archive.pod
+# Checkmk (cmk-push-agent container-apps): keine App-Plugins im Container.
+# Das Archiv prüft havora status (status_checks: Archiv, Journal, Integrität,
+# Aufbewahrung); PHP und piler kommen mit dem Image. Die generischen Plugins
+# piler und phpversions meldeten hier Fehlalarme (havora-ws, 2026-12-05).
+Label=org.bashclub.cmk-push-agent.plugins=none
 HostName=archive
 Volume=%h/etc:/etc/piler
 Volume=%h/conf:/havora/conf:ro
