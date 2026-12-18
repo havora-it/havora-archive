@@ -1,3 +1,12 @@
+havora-archive (0.15.4) unstable; urgency=medium
+
+  * Suchindex: Manticore Linie 32.1 statt 25.0 (Sicherheit,
+    GHSA-g6x8-4gpr-2w88: Heap-Lesefehler vor der Anmeldung im
+    MySQL-Handshake, behoben ab 32.1.3). Bestandsindex 25.0 wird ohne
+    Umbau übernommen (Probe: Treffer, Präfixsuche, Schreiben, Neustart).
+
+ -- Thorsten Spille <thorsten@spille-it.de>  Fri, 18 Dec 2026 16:41:22 +0100
+
 havora-archive (0.15.3) unstable; urgency=medium
 
   * Paket: Maintainer-Adresse in debian/control auf die Adresse von Spille

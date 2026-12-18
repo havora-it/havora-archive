@@ -8,7 +8,7 @@ After=network-online.target
 ConditionPathIsMountPoint=%h/index
 
 [Container]
-Image=registry.havora-it.de/havora-archive/manticore:25.0
+Image=registry.havora-it.de/havora-archive/manticore:32.1
 ContainerName=havora-archive-index
 Pod=havora-archive.pod
 # Checkmk (cmk-push-agent container-apps): keine App-Plugins im Container.
