@@ -1,3 +1,11 @@
+havora-archive (0.16.0) unstable; urgency=medium
+
+  * Stufe session (ADR 0058): Import und Suche, Eingang aus Stalwart
+    wird wiederholt.
+  * Braucht havora-core >= 0.185.0 (restart im Modulvertrag).
+
+ -- Thorsten Spille <thorsten@spille-it.de>  Wed, 23 Dec 2026 14:00:00 +0100
+
 havora-archive (0.15.3) unstable; urgency=medium
 
   * Paket: Maintainer-Adresse in debian/control auf die Adresse von Spille

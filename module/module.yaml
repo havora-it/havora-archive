@@ -71,6 +71,12 @@ databases:
 retention:
   reason: "Aufbewahrungsfrist archivierter Mails (§ 147 AO, § 257 HGB)"
   check: bin/retention
+# Stufe für Neustarts (ADR 0058, havora-core >= 0.185.0): wann außerhalb des
+# Wartungsfensters neu gestartet werden darf.
+# mailpiler: laufender Import bzw. laufende Suche; der Eingang aus Stalwart
+# wird wiederholt (Belegt-Prüfung folgt mit ADR 0058 Schritt 2)
+restart:
+  default: session
 hooks:
   # purge: Zustand unter /var/lib/havora-archive entfernen, Hinweis auf
   # piler.key (mit dem Dataset weg). Die AD-Gruppen bleiben (ADR 0052)
